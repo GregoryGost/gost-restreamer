@@ -13,10 +13,11 @@ import (
 	"testing"
 
 	"github.com/GregoryGost/gost-restreamer/internal/config"
+	"github.com/GregoryGost/gost-restreamer/internal/monitoring/logging"
 )
 
 // Проверяет, что обязательный WARN о приоритете конфигурационных файлов проходит при пороге ERROR до
-// первой привязки слушателя, сохраняя фильтрацию обычных записей.
+// первой привязки слушателя и попадает в stdout. Обычная диагностика ERROR остаётся в stderr.
 func TestAcceptanceFilePriorityWarningSurvivesErrorThreshold(t *testing.T) {
 	// dir выделяет изолированный каталог двух стандартных конфигурационных файлов.
 	dir := t.TempDir()
@@ -45,11 +46,15 @@ func TestAcceptanceFilePriorityWarningSurvivesErrorThreshold(t *testing.T) {
 	// c дополняет изолированные настройки приложения уровнем из выбранного файла.
 	c := acceptanceConfig(t, acceptanceHelper(t))
 	c.Logging = loaded.Logging
-	// log сохраняет JSON-записи до раннего отказа привязки слушателя и завершения частичной сборки.
-	log := &acceptanceLog{}
+	// stdout получает предупреждения и обычную диагностику, stderr получает ошибки приложения.
+	stdout, stderr := &acceptanceLog{}, &acceptanceLog{}
 	// d подставляет журнал, обязательное предупреждение и контроль ранних записей перед отказом
 	// слушателя.
-	d := acceptanceDependencies(log)
+	d := acceptanceDependencies(stdout)
+	d.logger = func(c logging.Config) (*logging.Sink, error) {
+		// Подключает отдельные буферы вывода для проверки маршрутизации обоих потоков приложения.
+		return logging.New(c, stdout, stderr)
+	}
 	d.warning = selected.Warning
 	d.afterAcquire = func(stage string, a *Application) error {
 		// После открытия журнала создаёт обычные записи разных уровней для сравнения с обязательным
@@ -88,39 +93,41 @@ func TestAcceptanceFilePriorityWarningSurvivesErrorThreshold(t *testing.T) {
 	// warnings считает обязательные предупреждения выбора файла; ordinaryErrors считает контрольные
 	// записи ERROR, проходящие обычный фильтр.
 	warnings, ordinaryErrors := 0, 0
-	// scanner читает итоговый журнал частичного запуска по целым JSON-записям.
-	scanner := bufio.NewScanner(strings.NewReader(log.text()))
-	for scanner.Scan() {
-		// record принимает поля очередного события для проверки уровня, путей и обычной
-		// фильтрации.
-		var record map[string]any
-		// err содержит отказ разбора очередной записи захваченного журнала.
-		if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
+	// stream содержит проверяемый поток итогового журнала частичного запуска.
+	for _, stream := range []*acceptanceLog{stdout, stderr} {
+		// scanner читает захваченный поток по целым JSON-строкам.
+		scanner := bufio.NewScanner(strings.NewReader(stream.text()))
+		for scanner.Scan() {
+			// record принимает поля события для проверки назначения, уровня и путей.
+			var record map[string]any
+			// err содержит отказ разбора очередной записи журнала.
+			if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
+				t.Fatal(err)
+			}
+			switch record["msg"] {
+			case "config_file_priority":
+				warnings++
+				if stream != stdout || record["level"] != "WARN" || record["yaml_path"] != yamlPath || record["yml_path"] != ymlPath || record["selected"] != yamlPath {
+					t.Error("предупреждение потеряло назначение, уровень или пути", record)
+				}
+			case "ordinary_info", "ordinary_warning":
+				t.Error("обычная запись обошла настроенный порог ERROR", record)
+			case "ordinary_error":
+				ordinaryErrors++
+				if stream != stderr || record["level"] != "ERROR" {
+					t.Error("контрольная запись потеряла назначение или уровень ERROR", record)
+				}
+			}
+		}
+		// err содержит отказ построчного чтения текущего потока.
+		if err := scanner.Err(); err != nil {
 			t.Fatal(err)
 		}
-		switch record["msg"] {
-		case "config_file_priority":
-			warnings++
-			if record["level"] != "WARN" || record["yaml_path"] != yamlPath || record["yml_path"] != ymlPath || record["selected"] != yamlPath {
-				t.Error("предупреждение потеряло уровень или точные пути", record)
-			}
-		case "ordinary_info", "ordinary_warning":
-			t.Error("обычная запись обошла настроенный порог ERROR", record)
-		case "ordinary_error":
-			ordinaryErrors++
-			if record["level"] != "ERROR" {
-				t.Error("контрольная запись потеряла уровень ERROR", record)
-			}
-		}
-	}
-	// err содержит отказ построчного чтения итогового журнала.
-	if err := scanner.Err(); err != nil {
-		t.Fatal(err)
 	}
 	if ordinaryErrors != 1 {
 		t.Errorf("ожидалась одна контрольная запись ERROR, получено %d", ordinaryErrors)
 	}
 	if warnings != 1 {
-		t.Errorf("при пороге ERROR ожидалось одно обязательное предупреждение WARN, получено %d; журнал:\n%s", warnings, log.text())
+		t.Errorf("при пороге ERROR ожидалось одно обязательное предупреждение WARN, получено %d", warnings)
 	}
 }

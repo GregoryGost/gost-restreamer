@@ -4,25 +4,30 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"math"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/GregoryGost/gost-restreamer/internal/chat/ingresslog"
 	"github.com/GregoryGost/gost-restreamer/internal/core"
+	"github.com/GregoryGost/gost-restreamer/internal/monitoring/logging"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/dynamicpb"
 )
 
 // Read читает один серверный поток YouTube для req.Key.ChannelID. До первого
 // ответа действует срок подключения, затем чтением управляет ctx. Все вызовы
-// sink используют req.Token. При сетевом разрыве или отзыве допуска к пакету
+// sink используют req.Token. Журнал получает элементы пакета до публикации.
+// При сетевом разрыве или отзыве допуска к пакету
 // ChatReadRetry возвращает позицию последнего обработанного пакета, если ctx
 // ещё действует. Новая попытка принадлежит Manager.
 func (a *Adapter) Read(ctx context.Context, req core.ChatReadRequest, sink core.ChatAdapterSink) error {
@@ -78,11 +83,16 @@ func (a *Adapter) Read(ctx context.Context, req core.ChatReadRequest, sink core.
 		response := dynamicpb.NewMessage(method.Output())
 		// receiveErr сообщает о завершении RPC либо об ошибке чтения ответа.
 		receiveErr := stream.RecvMsg(response)
+		// received сохраняет факт доставки пакета независимо от состояния таймера первого ответа.
+		received := receiveErr == nil
 		if !confirmed {
 			stopConnectTimer()
 			if rpcCtx.Err() != nil {
 				receiveErr = rpcCtx.Err()
 			}
+		}
+		if received && ingresslog.Enabled(ctx, a.logger) {
+			a.logStreamBatch(ctx, req, response.ProtoReflect())
 		}
 		if receiveErr != nil {
 			return finishStreamFailure(ctx, req, sink, receiveErr, resume)
@@ -115,6 +125,36 @@ func (a *Adapter) Read(ctx context.Context, req core.ChatReadRequest, sink core.
 			return sink.Status(ctx, req.Token, core.ChatFailed, core.ChatReasonEnded)
 		}
 	}
+}
+
+// logStreamBatch записывает каждый LiveChatMessage из response, включая отдельно
+// переданный активный опрос. req содержит локальные идентификаторы чтения, ctx
+// передаётся журналу. Ответ без элементов не создаёт записи о сообщении.
+func (a *Adapter) logStreamBatch(ctx context.Context, req core.ChatReadRequest, response protoreflect.Message) {
+	// items содержит все полученные сообщения пакета в порядке платформы.
+	items := response.Get(protobufField(response, "items")).List()
+	// index обозначает позицию полученного сообщения, включая пропускаемые лентой.
+	for index := range items.Len() {
+		a.logStreamItem(ctx, req, items.Get(index).Message())
+	}
+	// poll содержит отдельно доставленный LiveChatMessage активного опроса.
+	if poll := response.Get(protobufField(response, "active_poll_item")).Message(); poll.IsValid() {
+		a.logStreamItem(ctx, req, poll)
+	}
+}
+
+// logStreamItem сохраняет item в protobuf, включая поля, неизвестные локальной схеме.
+// При ошибке кодирования диагностика сохраняет причину без влияния на чтение req.
+func (a *Adapter) logStreamItem(ctx context.Context, req core.ChatReadRequest, item protoreflect.Message) {
+	// messageID берётся из сообщения до обработки содержимого.
+	messageID := protobufString(item, "id")
+	// data содержит сериализованный LiveChatMessage. err сообщает об ошибке его кодирования.
+	data, err := proto.Marshal(item.Interface())
+	if err != nil {
+		ingresslog.Received(ctx, a.logger, req, messageID, slog.String("payload_error", err.Error()))
+		return
+	}
+	ingresslog.Received(ctx, a.logger, req, messageID, logging.Binary("payload", data))
 }
 
 // streamContext создаёт дочерний контекст потока и таймер на timeout.

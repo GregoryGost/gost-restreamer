@@ -2,6 +2,7 @@
 package vkvideolive
 
 import (
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -30,6 +31,8 @@ const (
 type Adapter struct {
 	// limits ограничивает длительность и размер запросов и сообщений.
 	limits core.ChatLimits
+	// logger принимает местную диагностику полученных сообщений, если он задан.
+	logger *slog.Logger
 	// oauthBase содержит адрес выдачи токена приложения.
 	oauthBase string
 	// apiBase содержит адрес сервиса DevAPI.
@@ -42,11 +45,16 @@ type Adapter struct {
 	now func() time.Time
 }
 
-// New проверяет limits и создаёт адаптер с фиксированными адресами VK.
-// Сетевые соединения открываются только при последующих вызовах.
-func New(limits core.ChatLimits) (*Adapter, error) {
-	if limits.Validate() != nil || limits.UpstreamHTTPBytes >= math.MaxInt64 || limits.UpstreamMessageBytes >= math.MaxInt64 {
+// New проверяет limits и создаёт адаптер с фиксированными адресами VK и необязательным
+// журналом сообщений, переданным в loggers. Соединения открывают последующие вызовы.
+func New(limits core.ChatLimits, loggers ...*slog.Logger) (*Adapter, error) {
+	if limits.Validate() != nil || limits.UpstreamHTTPBytes >= math.MaxInt64 || limits.UpstreamMessageBytes >= math.MaxInt64 || len(loggers) > 1 {
 		return nil, core.ErrInvalid
+	}
+	// logger остаётся пустым, когда вызывающий не настроил диагностику сообщений.
+	var logger *slog.Logger
+	if len(loggers) == 1 {
+		logger = loggers[0]
 	}
 	// dialer ограничивает установление TCP-соединения.
 	dialer := net.Dialer{Timeout: limits.ConnectTimeout}
@@ -64,7 +72,7 @@ func New(limits core.ChatLimits) (*Adapter, error) {
 		Protocols:              protocols,
 	}
 	return &Adapter{
-		limits: limits, oauthBase: oauthBase, apiBase: apiBase, socketURL: socketURL, now: time.Now,
+		limits: limits, logger: logger, oauthBase: oauthBase, apiBase: apiBase, socketURL: socketURL, now: time.Now,
 		httpClient: &http.Client{Transport: transport, CheckRedirect: refuseRedirect},
 	}, nil
 }

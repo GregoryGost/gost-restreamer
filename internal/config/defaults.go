@@ -1,6 +1,7 @@
 package config
 
 import (
+	"log/slog"
 	"time"
 
 	"github.com/GregoryGost/gost-restreamer/internal/core"
@@ -33,7 +34,7 @@ func Default() Config {
 		Monitoring:      Monitoring{MaxSources: 64, StaleAfter: 6 * second, ShutdownTimeout: 30 * second},
 		Telemetry:       Telemetry{MediaStaleAfter: 6 * second, Events: Events{MaxEvents: 2048, MaxBytes: 16 << 20, MaxEventBytes: 256 << 10, MaxPageSize: 100}, MaxGPUDevices: 8, MaxGPUUUIDBytes: 128, MaxGPUBytes: 64 << 10},
 		GPU:             GPU{MaxDevices: 8, MaxUUIDBytes: 128, MaxSnapshotBytes: 16 << 10, StaleAfter: 6 * second, ShutdownTimeout: 30 * second},
-		Logging:         Logging{MaxRecords: 1024, MaxBytes: 8 << 20, MaxRecordBytes: 1 << 20, ShutdownTimeout: 30 * second, Level: 0},
+		Logging:         Logging{Level: slog.LevelInfo},
 		API:             API{JSONBytes: 1 << 20, UploadBytes: 1 << 30, UploadReadTimeout: 5 * time.Minute, OperationTimeout: 10 * second, ShutdownTimeout: 30 * second, SSEClients: 16, SSEPageSize: 100, SSEFrameBytes: 1 << 20, SSEWriteTimeout: 5 * second, SSEHeartbeat: 15 * second},
 		Chat:            core.DefaultChatLimits(),
 		Observation:     Observation{MaxSessions: 2, MaxGroups: 16, MaxOutputs: 32, MaxFFmpegWorkers: 32, MaxIdentifierBytes: 256, MaxErrorBytes: 64 << 10, MaxBytes: 16 << 20},

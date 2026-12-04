@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -126,6 +127,10 @@ type chatHTTPWriter struct {
 	timeout time.Duration
 	// limit ограничивает полный размер снимка либо кадра.
 	limit uint64
+	// logger записывает отправленные сообщения при обслуживании SSE.
+	logger *slog.Logger
+	// streamID берётся из пути SSE-запроса и используется для сопоставления записей журнала.
+	streamID core.ID
 }
 
 // chatWriter связывает запись ответа с реальным транспортом Chi и проверенными бюджетами.
@@ -138,19 +143,26 @@ func (a *API) chatWriter(ctx huma.Context, limit uint64) chatHTTPWriter {
 	}
 }
 
-// write проверяет размер и отмену до записи. Flush выполняется под тем же сроком,
-// а перед ожиданием heartbeat или нового события срок снимается.
-func (w chatHTTPWriter) write(ctx context.Context, frame []byte) (result error) {
+// write передаёт снимок или служебный кадр и возвращает ошибку записи либо управления сроком.
+func (w chatHTTPWriter) write(ctx context.Context, frame []byte) error {
+	// err содержит ошибку транспорта, если порцию не удалось полностью передать или снять её срок.
+	_, err := w.writeAndFlush(ctx, frame)
+	return err
+}
+
+// writeAndFlush подтверждает полную запись frame и успешный Flush под одним сроком.
+// Ошибка снятия срока завершает ответ, а подтверждение уже выполненного Flush сохраняется.
+func (w chatHTTPWriter) writeAndFlush(ctx context.Context, frame []byte) (flushed bool, result error) {
 	if uint64(len(frame)) > w.limit {
-		return core.ErrObservationLimit
+		return false, core.ErrObservationLimit
 	}
 	// err сообщает об отмене клиента или закрытии API до начала кадра.
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	// err сообщает об отказе установки срока текущего кадра.
 	if err := w.control.SetWriteDeadline(time.Now().Add(w.timeout)); err != nil {
-		return err
+		return false, err
 	}
 	// Функция снимает срок даже после частичной записи либо ошибки Flush.
 	defer func() {
@@ -159,19 +171,21 @@ func (w chatHTTPWriter) write(ctx context.Context, frame []byte) (result error) 
 	// n учитывает записанные байты, err сообщает об отказе записи транспорта.
 	n, err := w.writer.Write(frame)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if n != len(frame) {
-		return io.ErrShortWrite
+		return false, io.ErrShortWrite
 	}
-	return w.control.Flush()
+	err = w.control.Flush()
+	return err == nil, err
 }
 
 // event передаёт один кадр. Если полезная нагрузка превышает предел, отправляет
 // управляющее событие и возвращает отказ для завершения прежней подписки.
+// Полностью записанное сообщение попадает в DEBUG-журнал после успешного Flush.
 func (w chatHTTPWriter) event(ctx context.Context, event core.ChatEvent) error {
-	// frame содержит готовый кадр, err сообщает о превышении бюджета или невозможности кодирования.
-	frame, err := chatwire.Frame(event, w.limit)
+	// frame содержит готовый кадр, data содержит байты его строки data, err сообщает об отказе кодирования.
+	frame, data, err := chatwire.FrameWithJSON(event, w.limit)
 	if err != nil {
 		if event.Kind != core.ChatEventResync {
 			// resync сохраняет позицию проблемного события, чтобы потребитель перечитал снимок.
@@ -184,7 +198,17 @@ func (w chatHTTPWriter) event(ctx context.Context, event core.ChatEvent) error {
 		}
 		return err
 	}
-	return w.write(ctx, frame)
+	// flushed подтверждает вывод кадра, err сохраняет ошибку транспорта или снятия срока.
+	flushed, err := w.writeAndFlush(ctx, frame)
+	if flushed && event.Kind == core.ChatEventMessage && event.Message != nil &&
+		w.logger != nil && w.logger.Enabled(ctx, slog.LevelDebug) {
+		// message содержит идентичность сообщения, уже переданного в этом HTTP-ответе.
+		message := event.Message
+		w.logger.DebugContext(ctx, "chat_message_sent", "component", "api", "provider", message.Provider,
+			"stream_id", w.streamID, "session_id", event.SessionID, "channel_id", message.ChannelID,
+			"provider_message_id", message.ProviderMessageID, "payload", string(data))
+	}
+	return err
 }
 
 // serveChatEvents подтверждает принятие потока и обслуживает выбранную страницу
@@ -192,6 +216,8 @@ func (w chatHTTPWriter) event(ctx context.Context, event core.ChatEvent) error {
 func (a *API) serveChatEvents(ctx huma.Context, input *chatEventsInput) {
 	// output связывает запись каждого кадра с транспортными бюджетами чатов.
 	output := a.chatWriter(ctx, a.config.ChatLimits.SSEFrameBytes)
+	output.logger = a.config.Logger
+	output.streamID = core.ID(input.StreamID)
 	// request ограничивает SSE временем жизни HTTP-клиента и API.
 	request := ctx.Context()
 	// err сообщает о невозможности сразу передать заголовки и начальный комментарий.

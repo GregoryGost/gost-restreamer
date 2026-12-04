@@ -116,7 +116,7 @@ func acceptanceDependencies(log *acceptanceLog) dependencies {
 		},
 		logger: func(c logging.Config) (*logging.Sink, error) {
 			// Создаёт настоящий журнал с захватом вывода в синхронизированный тестовый буфер.
-			return logging.New(c, log)
+			return logging.New(c, log, log)
 		},
 	}
 }

@@ -262,7 +262,9 @@ func checkNode(node *yaml.Node, typ reflect.Type, path string, active map[nodeTy
 		// f описывает очередное поле целевой Go-структуры, чьи YAML-тег и тип добавляются в
 		// fields.
 		for f := range typ.Fields() {
-			fields[f.Tag.Get("yaml")] = f.Type
+			// name содержит ключ из YAML-тега до параметров сериализации вроде omitempty.
+			name, _, _ := strings.Cut(f.Tag.Get("yaml"), ",")
+			fields[name] = f.Type
 		}
 		// seen учитывает имена явных ключей текущего отображения для отклонения повторов.
 		seen := map[string]bool{}

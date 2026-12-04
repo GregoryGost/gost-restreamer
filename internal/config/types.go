@@ -242,18 +242,20 @@ type GPU struct {
 	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
 }
 
-// Logging задаёт бюджеты асинхронного журнала, срок его остановки и уровень записей.
+// Logging задаёт уровень синхронного журнала. Поля Legacy* принимают прежние настройки YAML
+// для совместимости с установленными конфигурациями.
 type Logging struct {
-	// MaxRecords ограничивает число удерживаемых записей журнала.
-	MaxRecords int `yaml:"max_records"`
-	// MaxBytes задаёт общий бюджет удерживаемых байтов журнала.
-	MaxBytes uint64 `yaml:"max_bytes"`
-	// MaxRecordBytes ограничивает размер одной записи журнала в байтах.
-	MaxRecordBytes uint64 `yaml:"max_record_bytes"`
-	// ShutdownTimeout ограничивает ожидание завершения записи журнала.
-	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
 	// Level задаёт минимальный уровень обычных записей slog.
 	Level slog.Level `yaml:"level"`
+	// LegacyMaxRecords принимает прежний предел числа записей. Синхронный вывод его игнорирует.
+	LegacyMaxRecords int `yaml:"max_records,omitempty"`
+	// LegacyMaxBytes принимает прежний предел суммарного числа байтов. Синхронный вывод его игнорирует.
+	LegacyMaxBytes uint64 `yaml:"max_bytes,omitempty"`
+	// LegacyMaxRecordBytes принимает прежний предел размера записи. Синхронный вывод его игнорирует.
+	LegacyMaxRecordBytes uint64 `yaml:"max_record_bytes,omitempty"`
+	// LegacyShutdownTimeout принимает прежний срок остановки журнала. Ожидание ограничивает общий
+	// lifecycle.shutdown_timeout.
+	LegacyShutdownTimeout time.Duration `yaml:"shutdown_timeout,omitempty"`
 }
 
 // API задаёт размеры запросов, сроки управляющих операций и пределы SSE.

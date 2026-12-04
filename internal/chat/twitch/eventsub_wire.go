@@ -116,27 +116,33 @@ type eventSubFailure struct {
 	interrupted bool
 }
 
-// readEventSubFrame читает одно текстовое сообщение из conn. ctx ограничивает время
-// чтения. При отказе функция возвращает только безопасную причину без данных кадра.
-func readEventSubFrame(ctx context.Context, conn *websocket.Conn, limit uint64) (eventSubFrame, core.ChatReason) {
+// readEventSubFrame читает один конверт до limit байт из conn в пределах ctx.
+// Журнал получает сообщения текущего чтения req до типизированного разбора.
+// При отказе вызывающий получает безопасную причину без данных кадра.
+func (a *Adapter) readEventSubFrame(ctx context.Context, req core.ChatReadRequest, conn *websocket.Conn, limit uint64) (eventSubFrame, core.ChatReason) {
 	// kind различает текстовый и двоичный кадры, data содержит ограниченный JSON, err сообщает об отказе чтения.
 	kind, data, err := conn.Read(ctx)
 	if errors.Is(err, websocket.ErrMessageTooBig) || uint64(len(data)) > limit {
 		return eventSubFrame{}, core.ChatReasonLimit
 	}
+	if err != nil || kind != websocket.MessageText {
+		return eventSubFrame{}, core.ChatReasonNetwork
+	}
+	a.logEventSubFrame(ctx, req, data)
 	// frame содержит разобранное сообщение с полями, необходимыми для определения события.
 	var frame eventSubFrame
-	if err != nil || kind != websocket.MessageText || json.Unmarshal(data, &frame) != nil ||
-		!validEventSubID(frame.Metadata.ID) || frame.Metadata.Kind == "" || frame.Metadata.Timestamp.IsZero() || frame.Payload == nil {
+	if json.Unmarshal(data, &frame) != nil || !validEventSubID(frame.Metadata.ID) ||
+		frame.Metadata.Kind == "" || frame.Metadata.Timestamp.IsZero() || frame.Payload == nil {
 		return eventSubFrame{}, core.ChatReasonNetwork
 	}
 	return frame, core.ChatReasonNone
 }
 
 // openEventSub открывает один сокет и сверяет первое приветствие Twitch.
-// ctx ограничивает установление соединения и ожидание кадра. При ошибке сокет
+// ctx ограничивает установление соединения и ожидание кадра, req связывает
+// диагностику с чтением. При ошибке сокет
 // закрывается здесь, а при успехе его принимает вызывающий код.
-func (a *Adapter) openEventSub(ctx context.Context, socketURL string) (*websocket.Conn, eventSubSession, eventSubFailure) {
+func (a *Adapter) openEventSub(ctx context.Context, req core.ChatReadRequest, socketURL string) (*websocket.Conn, eventSubSession, eventSubFailure) {
 	// conn принимает сокет, response даёт HTTP-статус отказа, err сообщает ошибку установки соединения.
 	conn, response, err := websocket.Dial(ctx, socketURL, &websocket.DialOptions{HTTPClient: a.httpClient})
 	if err != nil {
@@ -149,7 +155,7 @@ func (a *Adapter) openEventSub(ctx context.Context, socketURL string) (*websocke
 	limit := min(a.limits.UpstreamMessageBytes, uint64(math.MaxInt64-1))
 	conn.SetReadLimit(int64(limit))
 	// welcome содержит ожидаемое приветствие, reason сообщает об отказе чтения или разбора.
-	welcome, reason := readEventSubFrame(ctx, conn, limit)
+	welcome, reason := a.readEventSubFrame(ctx, req, conn, limit)
 	if reason == core.ChatReasonNone && welcome.Metadata.Kind == "session_welcome" && welcome.Payload.Session != nil {
 		// session содержит параметры, которым можно доверять после проверки приветствия.
 		session := *welcome.Payload.Session

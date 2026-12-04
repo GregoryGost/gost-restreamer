@@ -176,7 +176,8 @@ func (a *Adapter) readSocket(ctx context.Context, req core.ChatReadRequest, sink
 // receive читает ограниченные сообщения WebSocket в session. opening применяется
 // до ACK подписки, затем чтение подчиняется сроку heartbeat и отмене attempt.
 // req и sink задают неизменную привязку обратных вызовов. acknowledge запускает
-// публикацию CONNECTED сразу после протокольного подтверждения.
+// публикацию CONNECTED сразу после протокольного подтверждения. Журнал получает
+// сообщения из доставленного кадра до обработки подтверждений и фильтрации публикаций.
 func (a *Adapter) receive(attempt, opening context.Context, req core.ChatReadRequest, sink core.ChatAdapterSink, session *socketSession, acknowledge func()) readFailure {
 	for attempt.Err() == nil {
 		// readCtx выбирает срок текущей фазы. cancel освобождает таймер сердцебиения при получении кадра.
@@ -200,6 +201,7 @@ func (a *Adapter) receive(attempt, opening context.Context, req core.ChatReadReq
 		if kind != websocket.MessageText || !utf8.Valid(data) {
 			return networkFailure()
 		}
+		a.logFramePublications(attempt, req, data)
 		// consumed отражает наличие хотя бы одной строки протокола в кадре.
 		consumed := false
 		// line содержит одну JSON-запись из последовательности Centrifugo. Пустой хвост после LF пропускается.

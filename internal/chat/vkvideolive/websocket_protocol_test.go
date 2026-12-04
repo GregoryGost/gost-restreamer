@@ -1,11 +1,13 @@
 package vkvideolive
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -428,6 +430,111 @@ func TestReadProcessesAcknowledgedBatchWhileConnectedIsBlocked(t *testing.T) {
 	}
 	if connected != 1 || gaps != 1 || !slices.Equal(messageIDs, []string{"9501", "", "9007199254740995"}) {
 		t.Fatalf("Ожидались одно подтверждение, один пробел и три публичные публикации после ACK, получено %d, %d и %v", connected, gaps, messageIDs)
+	}
+}
+
+// TestReadLogsEveryVKChatPublication проверяет исходный JSON публичных, приватных,
+// удалённых и дублирующих публикаций. Лента по-прежнему получает только публичное
+// сообщение подтверждённого канала, а уровень INFO отключает входные записи.
+func TestReadLogsEveryVKChatPublication(t *testing.T) {
+	// level задаёт порог реального обработчика JSON для текущего чтения.
+	for _, level := range []slog.Level{slog.LevelDebug, slog.LevelInfo} {
+		// Подтест открывает локальную подписку, чтобы проверить границы фильтрации и журналирования.
+		t.Run(level.String(), func(t *testing.T) {
+			// public сохраняет исходные пробелы, неизвестное поле и числовой ID без округления.
+			public := `{ "type":"message", "data":{"id":9007199254740995,"author":{"id":42,"name":"Автор"},"data":[{"type":"text","content":"Привет"}],"future":{"value":"\u00e9"}}}`
+			// private и deleted содержат скрытые варианты того же известного типа сообщения.
+			private := `{"type":"message","data":{"id":"private","isPrivate":true,"original":"Полностью приватное"}}`
+			deleted := `{"type":"message","data":{"id":"deleted","isDeleted":true,"original":"Удалённый текст"}}`
+			// incompatible помечено площадкой как сообщение, хотя тело не подходит под схему ленты.
+			incompatible := `{"type":"message","data":[1,2,3]}`
+			// shadow представляет вторую форму сообщения, а pending — полученное до ACK сообщение.
+			shadow := `{"type":"message_v8","data":{"id":"shadow","extra":[1,2,3]}}`
+			pending := `{"type":"message","data":{"id":"pending","author":{"id":42,"name":"Автор"},"data":[{"type":"text","content":"До ACK"}]}}`
+			// push помещает исходный payload в публикацию на данном канале без изменения его байтов.
+			push := func(channel, payload string) string {
+				return fmt.Sprintf(`{"push":{"channel":%q,"pub":{"data":%s}}}`, channel, payload)
+			}
+			// adapter использует протокольные фикстуры выдачи токена и подписки.
+			adapter := newSocketProtocolFixture(t, core.DefaultChatLimits(),
+				// Обработчик токена принимает синтетические полномочия приложения.
+				func(w http.ResponseWriter, r *http.Request) { fixtureDefaultSocketToken(t, w, r) },
+				// Сценарий отправляет разные публикации одним принятым WebSocket-кадром.
+				func(ctx context.Context, conn *websocket.Conn) {
+					// subscribe содержит команду подписки, ok сообщает об успехе открытия соединения.
+					subscribe, ok := fixtureAcceptConnect(t, ctx, conn, func(id int64) bool {
+						return writeFixtureText(t, ctx, conn, fixtureConnectReply(id))
+					})
+					if !ok {
+						return
+					}
+					// batch совмещает публикации с ACK и завершением сокета в общем кадре.
+					batch := strings.Join([]string{
+						push(fixtureChannel, pending), fixtureSubscribeReply(subscribe.ID),
+						push(fixtureChannel, private), push(fixtureChannel, deleted),
+						push(fixtureChannel, incompatible),
+						push(fixtureChannel, `{"type":"unknown_event","data":{"id":"other"}}`),
+						push(fixtureChannel, public), `{"push":{"disconnect":{"code":3005}}}`,
+						push(fixtureChannel, shadow),
+					}, "\n")
+					writeFixtureText(t, ctx, conn, batch)
+				})
+			// output получает записи этого экземпляра адаптера, request задаёт ID чтения.
+			var output bytes.Buffer
+			adapter.logger = slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: level}))
+			request := fixtureReadRequest()
+			request.StreamID = "log-stream"
+			request.Key.Session.SessionID = "log-session"
+			// sink наблюдает публичный выход, ctx и cancel ограничивают попытку.
+			sink := newFixtureReadSink(t)
+			ctx, cancel := context.WithTimeout(t.Context(), fixtureTimeout+time.Second)
+			defer cancel()
+			// err и retry проверяют прежний сетевой повтор после disconnect.
+			err := adapter.Read(ctx, request, sink)
+			retry, ok := errors.AsType[*core.ChatReadRetry](err)
+			if !ok || retry.Reason != core.ChatReasonNetwork {
+				t.Fatalf("Журналирование изменило итог подписки: %v", err)
+			}
+			// messageIDs содержит только идентификаторы сообщений, дошедших до ленты.
+			var messageIDs []string
+			// event представляет очередной вызов приёмника.
+			for _, event := range readFixtureEvents(sink) {
+				if event.message != nil {
+					messageIDs = append(messageIDs, event.message.ProviderMessageID)
+				}
+			}
+			if !slices.Equal(messageIDs, []string{"9007199254740995"}) {
+				t.Fatalf("Обработка входа изменила публичную ленту: %v", messageIDs)
+			}
+			if level == slog.LevelInfo {
+				if output.Len() != 0 {
+					t.Fatal("Записи о сообщениях появились при уровне INFO")
+				}
+				return
+			}
+			// records читает фактические строки журнала после завершения чтения.
+			records := json.NewDecoder(&output)
+			// index соответствует позиции записи, payload хранит оригинальный JSON публикации.
+			for index, payload := range []string{pending, private, deleted, incompatible, public, shadow} {
+				// record содержит одну полученную запись журнала.
+				var record map[string]any
+				// decodeErr означает, что ожидаемая запись не поступила либо не читается.
+				if decodeErr := records.Decode(&record); decodeErr != nil {
+					t.Fatal(decodeErr)
+				}
+				if record["msg"] != "chat_message_received" || record["level"] != "DEBUG" || record["provider"] != string(core.ChatVKVideoLive) ||
+					record["stream_id"] != string(request.StreamID) || record["session_id"] != string(request.Key.Session.SessionID) ||
+					record["channel_id"] != fixtureChannelID || record["provider_message_id"] != []string{"pending", "private", "deleted", "", "9007199254740995", "shadow"}[index] || record["payload"] != payload {
+					t.Fatalf("Запись %d потеряла идентификаторы или исходную публикацию: %v", index, record)
+				}
+			}
+			// extra позволяет обнаружить записи о служебном или неизвестном событии.
+			var extra map[string]any
+			// decodeErr равен EOF по завершении ожидаемых записей.
+			if decodeErr := records.Decode(&extra); !errors.Is(decodeErr, io.EOF) {
+				t.Fatalf("Лишняя запись журнала: %v, %v", extra, decodeErr)
+			}
+		})
 	}
 }
 

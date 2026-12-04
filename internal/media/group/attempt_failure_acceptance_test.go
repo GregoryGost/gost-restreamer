@@ -542,7 +542,7 @@ func TestFFmpegAttemptResultKeepsStoppedCleanupFailureAndFullJSON(t *testing.T) 
 			var output bytes.Buffer
 			// sink сохраняет полный структурированный журнал результата попытки в
 			// контрольный буфер.
-			sink, err := logging.New(logging.Config{MaxRecords: 16, MaxBytes: 1 << 20, MaxRecordBytes: 65536, ShutdownTimeout: time.Second, Level: slog.LevelInfo}, &output)
+			sink, err := logging.New(logging.Config{Level: slog.LevelInfo}, &output, &output)
 			if err != nil {
 				t.Fatal(err)
 			}
