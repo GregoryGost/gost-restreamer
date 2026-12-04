@@ -7,9 +7,10 @@ import (
 	"strings"
 )
 
-// chatWeb содержит страницы, клиентские модули, стили и значки площадок.
+// chatWeb содержит страницы, клиентские модули, стили, значки площадок и браузерные значки.
 //
 //go:embed chatweb/*.html chatweb/assets/*.js chatweb/assets/*.css chatweb/assets/*.svg
+//go:embed chatweb/assets/favicon.ico chatweb/assets/favicon-32x32.png chatweb/assets/apple-touch-icon.png
 var chatWeb embed.FS
 
 // registerChatWeb выдаёт две самостоятельные страницы с настроенными пределами ленты и регистрирует
@@ -37,11 +38,17 @@ func (a *API) registerChatWeb() {
 	for _, entry := range entries {
 		// filename содержит имя ресурса, а contentType задаёт его фактический формат для браузера.
 		filename, contentType := entry.Name(), "text/javascript; charset=utf-8"
+		// route задаёт публичный адрес ресурса. Браузерные ICO и PNG доступны по корневым адресам.
+		route := "/chat/assets/" + filename
 		switch {
 		case strings.HasSuffix(filename, ".css"):
 			contentType = "text/css; charset=utf-8"
 		case strings.HasSuffix(filename, ".svg"):
 			contentType = "image/svg+xml"
+		case filename == "favicon.ico":
+			route, contentType = "/"+filename, "image/vnd.microsoft.icon"
+		case filename == "favicon-32x32.png", filename == "apple-touch-icon.png":
+			route, contentType = "/"+filename, "image/png"
 		}
 		// asset содержит байты ресурса, err сообщает об ошибке внутри встроенной поставки.
 		asset, err := chatWeb.ReadFile("chatweb/assets/" + filename)
@@ -49,7 +56,7 @@ func (a *API) registerChatWeb() {
 			a.registrationErr = err
 			return
 		}
-		a.router.Get("/chat/assets/"+filename, serveChatWeb(contentType, asset))
+		a.router.Get(route, serveChatWeb(contentType, asset))
 	}
 }
 

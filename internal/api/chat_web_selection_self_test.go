@@ -17,35 +17,54 @@ import (
 )
 
 // TestChatWebServesEmbeddedPagesAndAssets проверяет поставку обеих страниц, их пределы
-// окна сообщений, публичные модули и заголовки браузерных ресурсов.
+// окна сообщений, ссылки на значки и форматы встроенных браузерных ресурсов.
 func TestChatWebServesEmbeddedPagesAndAssets(t *testing.T) {
 	// limits задаёт разные значения для подтверждения связи разметки с серверной конфигурацией.
 	limits := core.DefaultChatLimits()
 	limits.OverlayMessages, limits.DashboardMessages = 37, 149
 	// handler обслуживает зарегистрированные страницы и ресурсы из бинарника.
 	_, handler, _ := newChatStreamSelfFixture(t, limits)
+	// iconLinks задаёт обязательные ссылки на значки в обеих HTML-страницах.
+	iconLinks := []string{
+		`rel="icon" type="image/vnd.microsoft.icon" sizes="16x16 32x32 48x48" href="/favicon.ico"`,
+		`rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png"`,
+		`rel="icon" type="image/svg+xml" sizes="any" href="/chat/assets/favicon.svg"`,
+		`rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png"`,
+	}
 	// item связывает точный URL ресурса с MIME-типом и значимым содержимым.
 	for _, item := range []struct {
 		// path содержит не зависящий от префикса API адрес страницы или модуля.
 		path string
 		// mime задаёт формат, по которому браузер принимает ресурс.
 		mime string
-		// body содержит обязательный литерал текущей страницы или её ресурса.
-		body string
+		// fragments перечисляет ожидаемые фрагменты разметки и сигнатуры встроенных ресурсов.
+		fragments []string
 	}{
-		{path: "/chat/dashboard?stream_id=synthetic", mime: "text/html", body: `data-message-limit="149"`},
-		{path: "/chat/overlay?stream_id=synthetic", mime: "text/html", body: `data-message-limit="37"`},
-		{path: "/chat/assets/dashboard.js", mime: "text/javascript", body: "showDashboard()"},
-		{path: "/chat/assets/overlay.js", mime: "text/javascript", body: "ChatStream"},
-		{path: "/chat/assets/chat.css", mime: "text/css", body: ".overlay"},
+		{path: "/chat/dashboard?stream_id=synthetic", mime: "text/html", fragments: append([]string{`data-message-limit="149"`}, iconLinks...)},
+		{path: "/chat/overlay?stream_id=synthetic", mime: "text/html", fragments: append([]string{`data-message-limit="37"`}, iconLinks...)},
+		{path: "/chat/assets/dashboard.js", mime: "text/javascript", fragments: []string{"showDashboard()"}},
+		{path: "/chat/assets/overlay.js", mime: "text/javascript", fragments: []string{"ChatStream"}},
+		{path: "/chat/assets/chat.css", mime: "text/css", fragments: []string{".overlay"}},
+		{path: "/chat/assets/favicon.svg", mime: "image/svg+xml", fragments: []string{"<svg"}},
+		{path: "/favicon.ico", mime: "image/vnd.microsoft.icon", fragments: []string{"\x00\x00\x01\x00"}},
+		{path: "/favicon-32x32.png", mime: "image/png", fragments: []string{"\x89PNG\r\n\x1a\n"}},
+		{path: "/apple-touch-icon.png", mime: "image/png", fragments: []string{"\x89PNG\r\n\x1a\n"}},
 	} {
 		// request читает встроенный ресурс, response сохраняет его тело и заголовки.
 		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, item.path, nil)
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request)
 		if response.Code != http.StatusOK || !strings.HasPrefix(response.Header().Get("Content-Type"), item.mime) ||
-			!strings.Contains(response.Body.String(), item.body) || response.Header().Get("X-Content-Type-Options") != "nosniff" {
+			response.Header().Get("X-Content-Type-Options") != "nosniff" {
 			t.Fatalf("Неверный встроенный ресурс %s: статус=%d, заголовки=%v", item.path, response.Code, response.Header())
+		}
+		// body содержит полученные байты для проверки разметки и сигнатур файлов.
+		body := response.Body.String()
+		// fragment задаёт одну часть ответа, которую должен получить браузер.
+		for _, fragment := range item.fragments {
+			if !strings.Contains(body, fragment) {
+				t.Fatalf("Ресурс %s не содержит %q", item.path, fragment)
+			}
 		}
 	}
 }
