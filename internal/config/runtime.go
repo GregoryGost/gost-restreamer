@@ -19,7 +19,6 @@ import (
 	"github.com/GregoryGost/gost-restreamer/internal/media/rtmp"
 	"github.com/GregoryGost/gost-restreamer/internal/monitoring"
 	"github.com/GregoryGost/gost-restreamer/internal/monitoring/gpu"
-	"github.com/GregoryGost/gost-restreamer/internal/monitoring/logging"
 	"github.com/GregoryGost/gost-restreamer/internal/processowner"
 	"github.com/GregoryGost/gost-restreamer/internal/session"
 	"github.com/GregoryGost/gost-restreamer/internal/storage"
@@ -146,8 +145,7 @@ func (c Config) Validate() error {
 		{"storage", c.StorageOptions().Validate()}, {"session", c.SessionConfig().ValidateSettings()},
 		{"fallback", c.FallbackConfig().Validate()}, {"process.limits", processowner.Limits(c.Process.Limits).Validate()},
 		{"ingress", rtmp.Limits(c.Ingress).ValidateIngress()}, {"gpu", gpu.Config(c.GPU).Validate()},
-		{"logging", logging.Config(c.Logging).Validate()}, {"api", api.Limits(c.API).Validate()},
-		{"chat", api.ValidateChatLimits(c.Chat)},
+		{"api", api.Limits(c.API).Validate()}, {"chat", api.ValidateChatLimits(c.Chat)},
 	}
 	// check содержит очередной именованный результат проверки компонента.
 	for _, check := range checks {

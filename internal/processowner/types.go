@@ -13,7 +13,13 @@ import (
 // ProtocolVersion задаёт версию записей журнала и протокола запуска gost-process-helper.
 const ProtocolVersion = 1
 
+// HelperCanceledBeforeStartExitCode сообщает backend о закрытой резервации после отмены lifeline
+// до запуска целевого процесса. Применяется только при успешном завершении учёта helper.
+const HelperCanceledBeforeStartExitCode = 2
+
 var (
+	// ErrHelperCanceledBeforeStart передаёт точную причину выхода из RunHelper в его CLI.
+	ErrHelperCanceledBeforeStart = errors.New("запуск целевого процесса отменён до выполнения")
 	// ErrInvalid обозначает недопустимые параметры области, команды либо файловой идентичности.
 	ErrInvalid = errors.New("некорректные параметры владельца процессов")
 	// ErrLimit обозначает превышение явного бюджета журнала, команды либо регистрации операций.
@@ -95,6 +101,12 @@ type Result struct {
 	// Err объединяет ошибки helper, целевого процесса, чтения результата и завершения учёта ввода и
 	// вывода.
 	Err error
+	// CleanupFailed отмечает ошибку ожидания helper, закрытия lifeline, чтения результата или
+	// завершения учёта ввода и вывода. Признак нужен для диагностики и не записывается в журнал процессов.
+	CleanupFailed bool
+	// ShutdownSignal отмечает SIGINT или SIGKILL в сохранённом статусе Wait. Вызывающий
+	// отдельно проверяет свой контекст остановки. Признак вычисляется в памяти.
+	ShutdownSignal bool
 }
 
 // ScopeResult содержит текущую проверку завершения операций и очистки временных ресурсов области.

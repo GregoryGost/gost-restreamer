@@ -162,22 +162,33 @@ func (s *Scope) Start(ctx context.Context, command Command) (*Process, error) {
 		// result накапливает код, подтверждение Joined и ошибки helper, журнала и завершения
 		// backend-операции.
 		result := Result{ExitCode: -1, Err: errors.Join(helperErr, readerErr, readErr)}
+		result.CleanupFailed = result.Err != nil
 		if readErr == nil {
 			result.ExitCode = op.ExitCode
 			switch op.State {
 			case joined:
 				result.Joined = true
+				// При коде -1 точный формат Go WaitStatus отличает сигнальный выход от отказа Start.
+				result.ShutdownSignal = op.ExitCode == -1 &&
+					(op.Error == "signal: "+syscall.SIGINT.String() || op.Error == "signal: "+syscall.SIGKILL.String())
 				if op.Error != "" {
 					result.Err = errors.Join(result.Err, fmt.Errorf("процесс: %s", op.Error))
 				}
 			case closed:
 				result.Joined = true
 				result.Err = errors.Join(result.Err, ErrClosed)
+				// exit содержит код helper, а ok подтверждает наличие результата его завершения.
+				if exit, ok := errors.AsType[*exec.ExitError](helperErr); ok && exit.ExitCode() == HelperCanceledBeforeStartExitCode {
+					result.CleanupFailed = readerErr != nil
+				}
 			default:
 				result.Err = errors.Join(result.Err, ErrUnknown)
 			}
 		}
-		result.Err = errors.Join(result.Err, finishBackend())
+		// backendErr сообщает об отказе финальной записи учёта уже завершившегося ввода и вывода.
+		backendErr := finishBackend()
+		result.Err = errors.Join(result.Err, backendErr)
+		result.CleanupFailed = result.CleanupFailed || backendErr != nil
 		s.mu.Lock()
 		delete(s.processes, p.id)
 		delete(s.tickets, p.id)
@@ -256,9 +267,17 @@ func RunHelper(args []string) (resultErr error) {
 		<-readerDone
 		return closeErr
 	}
+	// canceledBeforeStart подтверждает причину отмены и успешную запись CLOSED.
+	canceledBeforeStart := false
 	defer func() {
-		// Добавляет ошибку закрытия lifeline к итоговой ошибке gost-process-helper.
-		resultErr = errors.Join(resultErr, closeLifeline())
+		// Закрывает lifeline и сообщает о штатной отмене только после успешного освобождения ресурса.
+		// closeErr содержит отказ закрытия lifeline после завершения остальных операций helper.
+		closeErr := closeLifeline()
+		if canceledBeforeStart && closeErr == nil {
+			resultErr = ErrHelperCanceledBeforeStart
+			return
+		}
+		resultErr = errors.Join(resultErr, closeErr)
 	}()
 	// r предоставляет helper доступ к точному корню журнала и сохранённым бюджетам области.
 	r := &Registry{root: root, config: Config{Root: args[1], Limits: h.Limits}}
@@ -268,6 +287,9 @@ func RunHelper(args []string) (resultErr error) {
 	// lock удерживает исключительную блокировку native-операции до сохранения её окончательного
 	// результата.
 	lock, err := lockExisting(ctx, root, operationPath(s.id, args[3])+".lock", true)
+	// lockErr сохраняет исход первой попытки получить блокировку, включая возможную ошибку
+	// закрытия дескриптора вместе с отменой.
+	lockErr := err
 	if errors.Is(err, context.Canceled) {
 		// Свободная блокировка позволяет подтвердить отказ до запуска даже при раннем EOF.
 		lock, err = lockExisting(context.Background(), root, operationPath(s.id, args[3])+".lock", false)
@@ -276,8 +298,12 @@ func RunHelper(args []string) (resultErr error) {
 		return err
 	}
 	defer func() {
-		// Освобождает блокировку нативной операции при любом возврате gost-process-helper.
-		_ = unlock(lock)
+		// Освобождает блокировку операции. Сбой исключает подтверждение штатной отмены.
+		// unlockErr содержит отказ освобождения блокировки нативной операции.
+		if unlockErr := unlock(lock); unlockErr != nil {
+			canceledBeforeStart = false
+			resultErr = errors.Join(resultErr, unlockErr)
+		}
 	}()
 	defer func() {
 		// После ошибки при отменённом контексте закрывает ещё не запущенное резервирование и сохраняет ошибку
@@ -292,6 +318,8 @@ func RunHelper(args []string) (resultErr error) {
 		if readErr == nil && op.State == reserved {
 			op.State = closed
 			readErr = writeRecord(root, operationPath(s.id, op.ID)+".json", op, h.Limits.MaxRecordBytes)
+			canceledBeforeStart = readErr == nil && op.Kind == "native" && canceledLockWait(resultErr) &&
+				(lockErr == nil || canceledLockWait(lockErr))
 		}
 		resultErr = errors.Join(resultErr, readErr)
 	}()
@@ -310,12 +338,20 @@ func RunHelper(args []string) (resultErr error) {
 	if err != nil {
 		return errors.Join(err, unlock(gate))
 	}
-	if h.Sealed || h.Acknowledged || op.State != reserved || op.Kind != "native" || ctx.Err() != nil {
+	// stopErr фиксирует отмену при проверке допуска, до закрытия gate.
+	stopErr := ctx.Err()
+	if h.Sealed || h.Acknowledged || op.State != reserved || op.Kind != "native" || stopErr != nil {
+		// pendingNative подтверждает, что эта операция ещё допускает физический запуск.
+		pendingNative := op.State == reserved && op.Kind == "native"
 		if op.State == reserved {
 			op.State = closed
 			err = writeRecord(root, operationPath(s.id, op.ID)+".json", op, h.Limits.MaxRecordBytes)
 		}
-		return errors.Join(ErrClosed, ctx.Err(), err, unlock(gate))
+		// gateErr содержит исход освобождения допуска после записи CLOSED.
+		gateErr := unlock(gate)
+		canceledBeforeStart = pendingNative && stopErr == context.Canceled && err == nil && gateErr == nil &&
+			(lockErr == nil || canceledLockWait(lockErr))
+		return errors.Join(ErrClosed, ctx.Err(), err, gateErr)
 	}
 	if op.ExtraFiles < 0 || op.ExtraFiles > h.Limits.MaxExtraFiles {
 		return errors.Join(ErrInvalid, unlock(gate))
@@ -401,6 +437,18 @@ func RunHelper(args []string) (resultErr error) {
 	op.ExitCode = cmd.ProcessState.ExitCode()
 	op.Error = errorText(waitErr)
 	return errors.Join(gateErr, closeErr, writeRecord(root, operationPath(s.id, op.ID)+".json", op, h.Limits.MaxRecordBytes))
+}
+
+// canceledLockWait отличает отмену lockExisting без присоединённой ошибки закрытия дескриптора.
+func canceledLockWait(err error) bool {
+	// joined предоставляет причины исхода ожидания, ok подтверждает форму errors.Join.
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok {
+		return err == context.Canceled
+	}
+	// causes содержит отмену и возможный самостоятельный отказ освобождения блокировки.
+	causes := joined.Unwrap()
+	return len(causes) == 1 && causes[0] == context.Canceled
 }
 
 // Возвращает текст ненулевой ошибки для сохранённого результата процесса; nil представляет пустой

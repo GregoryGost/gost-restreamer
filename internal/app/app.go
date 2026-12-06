@@ -34,7 +34,7 @@ import (
 type dependencies struct {
 	// listen открывает слушатель HTTP или ingest в ограниченном контексте запуска.
 	listen func(context.Context, string, string) (net.Listener, error)
-	// logger создаёт единственный журнал приложения с переданными бюджетами.
+	// logger создаёт единственный синхронный журнал приложения с настроенным уровнем.
 	logger func(logging.Config) (*logging.Sink, error)
 	// openStore открывает общее хранилище по пути и явным настройкам SQLite.
 	openStore func(context.Context, string, storage.Options) (*storage.Store, error)
@@ -86,6 +86,10 @@ type Application struct {
 	// httpServe наблюдает результат HTTP Serve; ingestServe наблюдает результат RTMP Serve для Wait
 	// и остановки.
 	httpServe, ingestServe *operation
+	// startupLog сохраняет незавершённую стартовую запись, если срок запуска истёк во время вывода.
+	startupLog *operation
+	// failureLog хранит операцию записи первой причины остановки до завершения приложения.
+	failureLog *operation
 	// owners сохраняет обязанности освобождения каждого приобретённого ресурса, включая частичный
 	// запуск.
 	owners shutdownOwners
@@ -157,7 +161,7 @@ func start(ctx context.Context, c config.Config, d dependencies) (*Application, 
 		d.listen = (&net.ListenConfig{}).Listen
 	}
 	if d.logger == nil {
-		d.logger = logging.NewStderr
+		d.logger = logging.NewStandard
 	}
 	if d.openStore == nil {
 		d.openStore = storage.Open
@@ -168,12 +172,11 @@ func start(ctx context.Context, c config.Config, d dependencies) (*Application, 
 	a.gate <- struct{}{}
 	err = a.acquire(startup, helper, d)
 	if err != nil {
-		a.LogError(err)
 		// shutdown задаёт независимый срок частичной очистки; stop освобождает его таймер после
 		// попытки остановки.
 		shutdown, stop := context.WithTimeout(context.Background(), c.Lifecycle.ShutdownTimeout)
 		// cleanup содержит итог освобождения уже приобретённого подграфа после отказа запуска.
-		cleanup := a.Shutdown(shutdown)
+		cleanup := a.ShutdownWithError(shutdown, err)
 		stop()
 		return a, errors.Join(err, cleanup)
 	}
@@ -223,11 +226,10 @@ func (a *Application) acquire(ctx context.Context, helper string, d dependencies
 	}
 	// err переносит результат последовательного приобретения и настройки общих компонентов.
 	var err error
-	a.sink, err = d.logger(logging.Config(a.config.Logging))
+	a.sink, err = d.logger(logging.Config{Level: a.config.Logging.Level})
 	if a.sink != nil {
 		a.owners.logger = &stopOwner{name: "logger", close: func(ctx context.Context) stopResult {
-			// Закрывает журнал и отдельно проверяет Done, поскольку ошибка Close сама по себе не подтверждает
-			// завершение.
+			// Ожидает начатые операции вывода и проверяет Done отдельно от ошибки записи или ожидания.
 
 			// err содержит результат Close журнала, отдельно от подтверждения его Done.
 			err := a.sink.Close(ctx)
@@ -243,7 +245,13 @@ func (a *Application) acquire(ctx context.Context, helper string, d dependencies
 	// w содержит сведения о конфликте конфигурационных файлов для обязательного предупреждения до
 	// bind.
 	if w := d.warning; w != nil {
-		a.sink.LogConfigFilePriorityWarning(w.YAMLPath, w.YMLPath, w.Selected)
+		err = a.logStartup(ctx, func() {
+			// Пишет предупреждение о выборе конфигурации до приобретения слушателей.
+			a.sink.LogConfigFilePriorityWarning(w.YAMLPath, w.YMLPath, w.Selected)
+		})
+		if err != nil {
+			return err
+		}
 	}
 	a.httpListener, err = d.listen(ctx, "tcp", a.config.HTTP.Address)
 	if a.httpListener != nil {
@@ -447,9 +455,28 @@ func (a *Application) acquire(ctx context.Context, helper string, d dependencies
 	})
 	// build содержит единые сведения текущего бинарника для стартового события application_started.
 	build := buildinfo.Current()
-	a.sink.Logger().Info("application_started", "http", a.HTTPAddress(), "ingest", a.IngestAddress(),
-		"version", build.Version, "commit", build.Commit, "dirty", build.Dirty, "go_version", build.GoVersion)
-	return nil
+	// httpAddress и ingestAddress сохраняют адреса слушателей для записи после передачи транспортам.
+	httpAddress, ingestAddress := a.HTTPAddress(), a.IngestAddress()
+	return a.logStartup(ctx, func() {
+		// Пишет адреса и версию приложения после запуска обслуживания.
+		a.sink.Logger().Info("application_started", "http", httpAddress, "ingest", ingestAddress,
+			"version", build.Version, "commit", build.Commit, "dirty", build.Dirty, "go_version", build.GoVersion)
+	})
+}
+
+// logStartup ждёт завершения прямой записи write до отмены или истечения срока запуска ctx.
+// При отмене сохраняет незавершённую операцию для Shutdown, поскольку получатель вывода может
+// продолжать запись.
+func (a *Application) logStartup(ctx context.Context, write func()) error {
+	a.startupLog = startOperation(func() stopResult {
+		// Выполняет один синхронный вызов журнала и подтверждает его возврат.
+		write()
+		return stopResult{joined: true}
+	})
+	if a.startupLog.wait(ctx) {
+		a.startupLog = nil
+	}
+	return ctx.Err()
 }
 
 // capabilities дополняет проверку исполняемых файлов явной недоступностью NVIDIA вне Linux.
@@ -493,14 +520,6 @@ func (a *Application) IngestAddress() string {
 // Done закрывается после подтверждённой остановки всех принадлежащих приложению ресурсов. Историческая
 // ошибка завершённой работы может сохраняться и после закрытия канала.
 func (a *Application) Done() <-chan struct{} { return a.done }
-
-// LogError передаёт ненулевую ошибку в имеющийся асинхронный журнал приложения. Отсутствие журнала и
-// nil не создают дополнительного вывода.
-func (a *Application) LogError(err error) {
-	if err != nil && a.sink != nil {
-		a.sink.Logger().Error("application_error", "error", err)
-	}
-}
 
 // Wait ожидает отмену ненулевого ctx либо завершение HTTP- или RTMP-обслуживания. До запуска обеих
 // операций возвращает core.ErrNotReady, при отмене — ошибку контекста, при возврате Serve — его ошибку с

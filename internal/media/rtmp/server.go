@@ -63,8 +63,8 @@ type Server struct {
 	opts Options
 	// mu защищает активные соединения, слушатели и начало остановки.
 	mu sync.Mutex
-	// active связывает зарегистрированные соединения с отменой их обработчиков до возврата handle.
-	active map[net.Conn]context.CancelFunc
+	// active хранит зарегистрированные соединения и действия их остановки до возврата handle.
+	active map[net.Conn]*obsConnection
 	// listeners содержит слушатели, закрываемые сервером при остановке.
 	listeners map[net.Listener]struct{}
 	// stopping запрещает регистрацию новых слушателей и соединений после начала Shutdown.
@@ -87,7 +87,7 @@ func NewServer(opts Options) (*Server, error) {
 	if opts.Core == nil || opts.Route == nil || (opts.Feed == nil && opts.Admit == nil) || (opts.Admit != nil && opts.AdmissionTimeout <= 0) {
 		return nil, core.ErrInvalid
 	}
-	return &Server{opts: opts, active: make(map[net.Conn]context.CancelFunc), listeners: make(map[net.Listener]struct{}), changed: make(chan struct{}), results: make(chan Result, opts.Limits.MaxConnections)}, nil
+	return &Server{opts: opts, active: make(map[net.Conn]*obsConnection), listeners: make(map[net.Listener]struct{}), changed: make(chan struct{}), results: make(chan Result, opts.Limits.MaxConnections)}, nil
 }
 
 // Results возвращает ограниченный канал исходов соединений; заполнение канала учитывается через
@@ -170,8 +170,9 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 			}
 			return errors.Join(err, stopErr)
 		}
-		// handlerCtx задаёт отменяемый сервером срок обработчика; err сообщает об отказе регистрации.
-		handlerCtx, err := s.register(ctx, conn)
+		// handlerCtx ограничивает время жизни обработчика. registered хранит сокет и действие его
+		// остановки. err сообщает об отказе регистрации.
+		handlerCtx, registered, err := s.register(ctx, conn)
 		if err != nil {
 			_ = conn.Close()
 			s.report(err)
@@ -179,7 +180,7 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 		}
 		go func() {
 			// Обслуживает зарегистрированное соединение; закрытие, учёт и сообщение результата выполняет handle.
-			_ = s.handle(handlerCtx, conn)
+			_ = s.handle(handlerCtx, registered)
 		}()
 	}
 }
@@ -195,25 +196,28 @@ func (s *Server) report(err error) {
 }
 
 // Под блокировкой проверяет остановку, предел соединений и отсутствие повторной регистрации, затем
-// принимает conn во владение Server и возвращает дочерний срок ctx, отменяемый Shutdown.
-func (s *Server) register(ctx context.Context, conn net.Conn) (context.Context, error) {
+// принимает conn во владение Server и возвращает запись соединения и дочерний контекст ctx,
+// отменяемый Shutdown.
+func (s *Server) register(ctx context.Context, conn net.Conn) (context.Context, *obsConnection, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopping {
-		return nil, core.ErrClosed
+		return nil, nil, core.ErrClosed
 	}
 	if uint64(len(s.active)) >= uint64(s.opts.Limits.MaxConnections) {
-		return nil, ErrLimit
+		return nil, nil, ErrLimit
 	}
 	// exists показывает, было ли соединение уже зарегистрировано этим сервером.
 	if _, exists := s.active[conn]; exists {
-		return nil, core.ErrInvalid
+		return nil, nil, core.ErrInvalid
 	}
 	// lifetime наследует ctx; cancel регистрируется под той же mu, что и stopping,
 	// поэтому Shutdown не может пропустить отмену принятого обработчика.
 	lifetime, cancel := context.WithCancel(ctx)
-	s.active[conn] = cancel
-	return lifetime, nil
+	// registered даёт всем путям остановки одно действие закрытия и сохраняет его исход.
+	registered := &obsConnection{conn: conn, cancel: cancel, closeDone: make(chan struct{})}
+	s.active[conn] = registered
+	return lifetime, registered, nil
 }
 
 // Handle синхронно обслуживает и закрывает одно соединение. Предел соединений
@@ -223,20 +227,32 @@ func (s *Server) Handle(ctx context.Context, conn net.Conn) error {
 		return core.ErrInvalid
 	}
 	// lifetime ограничивает обработчик контекстом ctx и явной остановкой Server;
-	// err сообщает об отказе регистрации.
-	lifetime, err := s.register(ctx, conn)
+	// registered содержит принятое соединение. err сообщает об отказе регистрации.
+	lifetime, registered, err := s.register(ctx, conn)
 	if err != nil {
 		_ = conn.Close()
 		return err
 	}
-	return s.handle(lifetime, conn)
+	return s.handle(lifetime, registered)
 }
 
 // Обслуживает зарегистрированное соединение: ограничивает запуск, проверяет публикацию через core и
-// передаёт сообщения только внутри действующего RuntimeLease. Отмена или отзыв закрывают сокет; при
-// выходе ждёт наблюдателей и пытается отозвать допуск с отдельным ограниченным контекстом, включая
-// ошибку отзыва в результат.
-func (s *Server) handle(ctx context.Context, conn net.Conn) (result error) {
+// передаёт сообщения только внутри действующего RuntimeLease. ctx ограничивает время жизни
+// registered. Отмена или отзыв закрывают сокет. При выходе обработчик фиксирует причину завершения
+// до собственного отзыва и ждёт наблюдателей. result объединяет ошибку обработки и ошибку отзыва,
+// передаётся в Result.Err и возвращается из Handle.
+func (s *Server) handle(ctx context.Context, registered *obsConnection) (result error) {
+	// conn обозначает принятый сокет, через который обработчик ведёт обмен RTMP.
+	conn := registered.conn
+	// streamID и sessionID накапливают известные идентификаторы для записи о завершении.
+	var streamID, sessionID core.ID
+	// lease хранит только успешно активированный допуск, чтобы при выходе отозвать ровно его.
+	var lease *core.RuntimeLease
+	// leaseWatchDone останавливает наблюдение допуска. leaseWatchExit подтверждает выход его
+	// наблюдателя. Каналы появляются только после активации.
+	var leaseWatchDone, leaseWatchExit chan struct{}
+	// executionEnd сохраняет известную причину отказа операции с контекстом или допуском.
+	executionEnd := obsConnectionError
 	// closed останавливает наблюдателя контекста после завершения обработки соединения.
 	closed := make(chan struct{})
 	// watchExit закрывается после выхода наблюдателя контекста соединения.
@@ -247,23 +263,47 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) (result error) {
 		defer close(watchExit)
 		select {
 		case <-ctx.Done():
-			_ = conn.Close()
+			registered.beginClose(obsServiceStop)
 		case <-closed:
 		}
 	}()
 	defer func() {
-		// Закрывает соединение, дожидается наблюдателя контекста, публикует результат и удаляет соединение из
-		// активного учёта.
-
-		_ = conn.Close()
+		// Учитывает исход обработчика отдельно от отзыва допуска и закрытия сокета, ждёт
+		// наблюдателей, публикует результат и удаляет соединение из активного учёта.
+		// executionErr хранит причину завершения обработки до попыток освобождения ресурсов.
+		executionErr := result
+		// reason определяется до собственного отзыва допуска, который также будит наблюдателя.
+		reason := registered.completion(executionErr, executionEnd)
+		// cleanupErr сохраняет ошибки освобождения ресурсов для журнала.
+		var cleanupErr error
+		// leaseID заполняется только после активации конкретной публикации.
+		var leaseID core.ID
+		if lease != nil {
+			leaseID = lease.ID()
+			// cleanupCtx ограничивает независимый отзыв допуска. cancel освобождает его срок.
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), s.opts.Limits.ShutdownTimeout)
+			// revokeErr сохраняет исход точного отзыва для Result.Err и записи в журнал.
+			revokeErr := lease.Revoke(cleanupCtx)
+			cancel()
+			result = errors.Join(result, revokeErr)
+			if revokeErr != nil {
+				cleanupErr = fmt.Errorf("отзыв допуска OBS: %w", revokeErr)
+			}
+			close(leaseWatchDone)
+			<-leaseWatchExit
+		}
+		registered.beginClose(obsConnectionError)
 		close(closed)
 		<-watchExit
-		s.report(result)
-		if result != nil && s.opts.Logger != nil {
-			s.opts.Logger.Error("obs_connection", "component", "rtmp", "operation", "handle", "error", result)
+		<-registered.closeDone
+		// closeErr сообщает об исходе закрытия, начатого наблюдателем, Shutdown или самим обработчиком.
+		if closeErr := registered.closeErr; closeErr != nil && !obsErrorCausedBy(closeErr, net.ErrClosed) {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("закрытие соединения OBS: %w", closeErr))
 		}
+		s.report(result)
+		s.logOBSConnection(reason, executionErr, cleanupErr, streamID, sessionID, leaseID)
 		s.mu.Lock()
-		s.active[conn]()
+		registered.cancel()
 		delete(s.active, conn)
 		s.signalLocked()
 		s.mu.Unlock()
@@ -312,7 +352,9 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) (result error) {
 	}
 	// session фиксирует разрешённый запуск; router принадлежит именно этому запуску.
 	session, router, err := s.admit(admissionCtx, streamID, key)
+	sessionID = session.ID
 	if err != nil {
+		executionEnd = obsContextEnd(ctx, err)
 		_ = rc.RejectAction()
 		return err
 	}
@@ -326,8 +368,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) (result error) {
 	adapter := publication{router: router, wire: wire}
 	// fence сохраняет точную идентичность разрешённой Session для повторной проверки при активации.
 	fence := core.RuntimeSessionFence{SessionID: session.ID, Incarnation: session.Incarnation, Lifecycle: session.Lifecycle}
-	// lease содержит допуск OBS, ограничивающий обработку сообщений и отзыв источника.
-	lease, err := s.opts.Core.ActivateOBSFor(admissionCtx, fence, streamID, key, func(lease *core.RuntimeLease) (func(), error) {
+	lease, err = s.opts.Core.ActivateOBSFor(admissionCtx, fence, streamID, key, func(lease *core.RuntimeLease) (func(), error) {
 		// Создаёт источник маршрутизатора для выданного допуска OBS, связывает наблюдения с ID допуска и
 		// возвращает действие отзыва.
 
@@ -348,39 +389,25 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) (result error) {
 		}, nil
 	})
 	if err != nil {
+		executionEnd = obsContextEnd(ctx, err)
 		return err
 	}
 	cancelAdmission()
-	if s.opts.Logger != nil {
-		s.opts.Logger.Info("obs_publication", "component", "rtmp", "operation", "activate", "stream_id", streamID, "session_id", session.ID, "lease_id", lease.ID(), "url", rc.URL.String(), "publication_key", key)
-	}
-	// leaseWatchDone останавливает наблюдение отзыва допуска при завершении обработки.
-	leaseWatchDone := make(chan struct{})
-	// leaseWatchExit закрывается после выхода наблюдателя отзыва допуска.
-	leaseWatchExit := make(chan struct{})
+	leaseWatchDone = make(chan struct{})
+	leaseWatchExit = make(chan struct{})
 	go func() {
 		// Закрывает соединение после отзыва допуска OBS и закрывает leaseWatchExit при выходе.
 
 		defer close(leaseWatchExit)
 		select {
 		case <-lease.Done():
-			_ = conn.Close()
+			registered.beginClose(obsLeaseRetired)
 		case <-leaseWatchDone:
 		}
 	}()
-	defer func() {
-		// Отзывает допуск с отдельным ограниченным контекстом, присоединяет ошибку к результату и дожидается
-		// выхода наблюдателя допуска.
-
-		// cleanupCtx ограничивает независимую попытку отзыва допуска. cancel освобождает срок.
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), s.opts.Limits.ShutdownTimeout)
-		// err содержит результат отзыва допуска, присоединяемый к исходу соединения.
-		err := lease.Revoke(cleanupCtx)
-		cancel()
-		result = errors.Join(result, err)
-		close(leaseWatchDone)
-		<-leaseWatchExit
-	}()
+	if s.opts.Logger != nil {
+		s.opts.Logger.Info("obs_publication", "component", "rtmp", "operation", "activate", "stream_id", streamID, "session_id", session.ID, "lease_id", lease.ID(), "url", rc.URL.String(), "publication_key", key)
+	}
 	if err = conn.SetDeadline(time.Time{}); err != nil {
 		return err
 	}
@@ -393,10 +420,20 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) (result error) {
 			return err
 		}
 		adapter.receivedAt = time.Now()
+		// processed показывает, что допуск разрешил передачу сообщения адаптеру.
+		processed := false
 		if err = lease.Do(ctx, func() error {
 			// Обрабатывает принятое сообщение через adapter в пределах проверки действующего допуска OBS.
+			processed = true
 			return adapter.message(msg)
 		}); err != nil {
+			if !processed {
+				if err == core.ErrStale || err == core.ErrClosed {
+					executionEnd = obsLeaseRetired
+				} else {
+					executionEnd = obsContextEnd(ctx, err)
+				}
+			}
 			return err
 		}
 	}
@@ -407,12 +444,12 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) (result error) {
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.stopping = true
-	// conns сохраняет снимок активных соединений для закрытия вне блокировки.
-	conns := make([]net.Conn, 0, len(s.active))
-	// c обозначает соединение; cancel прекращает его зарегистрированный обработчик
-	// до ожидания и закрытия сокетов, включая ожидание Manager без сетевого чтения.
-	for c, cancel := range s.active {
-		cancel()
+	// conns сохраняет снимок активных записей соединений для закрытия вне блокировки.
+	conns := make([]*obsConnection, 0, len(s.active))
+	// c обозначает соединение, обработчик которого отменяется до ожидания и закрытия сокетов,
+	// включая ожидание Manager без сетевого чтения.
+	for _, c := range s.active {
+		c.cancel()
 		conns = append(conns, c)
 	}
 	// listeners сохраняет снимок принадлежащих серверу слушателей для закрытия вне блокировки.
@@ -428,7 +465,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	// c обозначает активное соединение, закрываемое при Shutdown.
 	for _, c := range conns {
-		_ = c.Close()
+		c.beginClose(obsServiceStop)
 	}
 	for {
 		s.mu.Lock()
@@ -553,16 +590,11 @@ func (p *publication) message(msg message.Message) error {
 		}
 		return p.videoPacketCTS(m.DTS, 0, m.Payload)
 	case *message.VideoExSequenceEnd, *message.AudioExSequenceEnd:
-		return ioEndSequence()
+		return errOBSSequenceEnd
 	case *message.Video, *message.AudioExMultitrack, *message.VideoExMultitrack:
 		return ErrCodec
 	}
 	return nil
-}
-
-// Возвращает ErrUnready с причиной завершения последовательности для прекращения текущего приёма.
-func ioEndSequence() error {
-	return fmt.Errorf("%w: завершение последовательности", ErrUnready)
 }
 
 // Извлекает ASC после заданного префикса, проверяет AAC-LC и отзывает готовый источник перед новой

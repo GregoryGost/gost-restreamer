@@ -138,6 +138,10 @@ func TestAcceptanceSessionMonitoringMeasuresIngressBeforeReadyAndAfterOverride(t
 	receiver, _ := newPublisherReceiver(t, false)
 	// f объединяет рабочую сессию, менеджер и хранилище для проверки входных и выходных измерений.
 	f := newSessionAcceptanceFixture(t, sessionAcceptanceBuildHelper(t), []string{"rtmp://" + receiver.listener.Addr().String() + "/live"}, []int{0})
+	// До первого пригодного для LIVE кадра тест устанавливает две публикации и ждёт снимок
+	// счётчиков каждой. Минута покрывает эти ожидания, чтобы подписка не закрылась во время
+	// проверки и группа получила все кадры после готовности входа.
+	f.config.Group.Switcher.Queue.ResyncTimeout = time.Minute
 	f.launch(t)
 	// current содержит запущенную сессию, мониторинг которой проверяется до и после замены входа.
 	current := f.running(t, f.start(t, "start-monitoring", f.destinations[0].ID))
@@ -158,10 +162,14 @@ func TestAcceptanceSessionMonitoringMeasuresIngressBeforeReadyAndAfterOverride(t
 	// before сохраняет оперативный снимок до объявления входа готовым для LIVE.
 	var before core.SessionRuntimeSnapshot
 	sessionAcceptanceWait(t, func() bool {
-		// Ожидает измерения входа, группы и выхода до объявления входного потока готовым.
+		// Ожидает все части первого измерения. Видеопакет и аудиоединица приходят отдельными
+		// RTMP-сообщениями, и сборщик может сделать снимок между ними.
 
 		before, _ = f.service.RuntimeSnapshot(context.Background(), fence)
-		return before.Input != nil && before.Input.Metrics != nil && len(before.Groups) == 1 && before.Groups[0].Metrics != nil && len(before.Outputs) == 1 && before.Outputs[0].Metrics != nil
+		return before.Input != nil && before.Input.Metrics != nil &&
+			before.Input.Metrics.VideoFrames >= 1 && before.Input.Metrics.AudioUnits >= 1 &&
+			len(before.Groups) == 1 && before.Groups[0].Metrics != nil &&
+			len(before.Outputs) == 1 && before.Outputs[0].Metrics != nil
 	})
 	// input содержит наблюдение первого подключения со счётчиками до готовности LIVE.
 	input := before.Input
@@ -185,10 +193,12 @@ func TestAcceptanceSessionMonitoringMeasuresIngressBeforeReadyAndAfterOverride(t
 	// replacement сохраняет снимок после замены публикации для проверки нового LeaseID и счётчиков.
 	var replacement core.SessionRuntimeSnapshot
 	sessionAcceptanceWait(t, func() bool {
-		// Ожидает новое подключение с другим LeaseID и независимыми счётчиками публикации.
+		// Ожидает оба видеопакета и обе аудиоединицы нового подключения с другим LeaseID.
 
 		replacement, _ = f.service.RuntimeSnapshot(context.Background(), fence)
-		return replacement.Input != nil && replacement.Input.Connected && replacement.Input.LeaseID != input.LeaseID && replacement.Input.Metrics != nil && replacement.Input.Metrics.VideoFrames == 2
+		return replacement.Input != nil && replacement.Input.Connected && replacement.Input.LeaseID != input.LeaseID &&
+			replacement.Input.Metrics != nil && replacement.Input.Metrics.VideoFrames == 2 &&
+			replacement.Input.Metrics.AudioUnits >= 2
 	})
 	if replacement.Input.Metrics.PayloadBytes != 2*wantPairBytes || !replacement.Input.Metrics.LastFrame.After(input.Metrics.LastFrame) || replacement.Groups[0].Metrics.LiveInput.VideoFrames != 0 {
 		t.Fatal("Override унаследовал счётчики или прежний отзыв повредил новое соединение", replacement)
@@ -261,10 +271,13 @@ func TestAcceptanceSessionMonitoringMeasuresIngressBeforeReadyAndAfterOverride(t
 	// final сохраняет снимок с ожидаемыми 122 входными и 120 потреблёнными группой видеопакетами.
 	var final core.SessionRuntimeSnapshot
 	sessionAcceptanceWait(t, func() bool {
-		// Ожидает точное число принятых входных и потреблённых группой видеопакетов.
+		// Ожидает видеопакеты и аудиоединицы на входе и в группе перед сравнением итоговых байтов.
 
 		final, _ = f.service.RuntimeSnapshot(context.Background(), fence)
-		return final.Input != nil && final.Input.Metrics != nil && final.Input.Metrics.VideoFrames == 122 && final.Groups[0].Metrics.LiveInput.VideoFrames == 120
+		return final.Input != nil && final.Input.Metrics != nil &&
+			final.Input.Metrics.VideoFrames == 122 && final.Input.Metrics.AudioUnits >= 122 &&
+			len(final.Groups) == 1 && final.Groups[0].Metrics != nil &&
+			final.Groups[0].Metrics.LiveInput.VideoFrames == 120 && final.Groups[0].Metrics.LiveInput.AudioUnits >= 120
 	})
 	if final.Input.Metrics.PayloadBytes != 122*wantPairBytes || final.Groups[0].Metrics.LiveInput.PayloadBytes != 120*wantPairBytes || final.Groups[0].Metrics.Output.VideoFrames < live.Groups[0].Metrics.Output.VideoFrames {
 		t.Fatal("известные AU/байты смешаны между входом, группой и назначением", final)

@@ -1,10 +1,13 @@
 package twitch
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -387,6 +390,98 @@ func TestEventSubAcknowledgementKeepaliveAndNormalization(t *testing.T) {
 	awaitTwitchSignal(t, ctx, peer.closed)
 	if len(sink.gaps) != 0 || len(sink.messages) != 0 || overlaps.Load() != 0 || sink.prematureConnected.Load() {
 		t.Fatal("Обычная отмена оставила допуск, лишнее сообщение или ошибочно сообщила о пробеле")
+	}
+}
+
+// TestEventSubLogsOriginalChatEvent проверяет исходный JSON уведомления, включая
+// неизвестные поля и тело с ошибкой типизированного разбора. Обе настройки
+// уровня сохраняют прежнюю фильтрацию и сетевой повтор.
+func TestEventSubLogsOriginalChatEvent(t *testing.T) {
+	// level выбирает порог реального обработчика JSON.
+	for _, level := range []slog.Level{slog.LevelDebug, slog.LevelInfo} {
+		// Подтест открывает локальную подписку, отправляет события и проверяет журнал после завершения чтения.
+		t.Run(level.String(), func(t *testing.T) {
+			// ctx ограничивает тестовую подписку, cancel завершает её ресурсы при ошибке.
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			// fixture открывает подлинный транспорт EventSub к изолированному серверу.
+			fixture := newSocketTestFixture(t, ctx, core.DefaultChatLimits())
+			// output получает только записи этого экземпляра адаптера.
+			var output bytes.Buffer
+			fixture.adapter.logger = slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: level}))
+			// request связывает ожидаемые записи с отдельными локальными ID потока и сессии.
+			request := socketTestReadRequest(new(atomic.Int32))
+			request.StreamID = "log-stream"
+			request.Key.Session.SessionID = "log-session"
+			// sink получает публичные сообщения, finished сообщает об освобождении сокета читателем.
+			sink, finished := startSocketTestRead(t, ctx, fixture, request)
+			// peer представляет сокет тестовой площадки после Upgrade.
+			peer := awaitTwitchSignal(t, ctx, fixture.peers)
+			peer.welcome(t, ctx, "log-socket", 10)
+			// call подтверждает исходный запрос на установление подписки Helix.
+			call := awaitTwitchSignal(t, ctx, fixture.calls)
+			sink.allowConnected.Store(true)
+			call.acknowledge("log-socket", "log-subscription")
+			sink.awaitState(t, ctx, core.ChatConnected)
+			// notification строит точную оболочку EventSub вокруг переданных байтов сообщения.
+			notification := func(subscription, event string) string {
+				return fmt.Sprintf(`{"metadata":{"message_id":"delivery-id","message_type":"notification","message_timestamp":%q,"subscription_type":"channel.chat.message","subscription_version":"1"},"payload":{"event":%s,"subscription":%s}}`,
+					testTimestamp, event, socketTestSubscription("log-socket", "enabled", subscription))
+			}
+			// public содержит текст с неизвестным ленте полем и исходными пробелами.
+			public := fmt.Sprintf(`{ "message_id": "public", "broadcaster_user_id":%q,"chatter_user_id":"455","chatter_user_name":"Зритель","message":{"text":"привет"},"future":{"text":"\u00e9", "n":9007199254740995}}`, testBroadcasterID)
+			// filtered обозначает сообщение, полученное до отказа сверки чужой подписки.
+			filtered := strings.Replace(public, `"message_id": "public"`, `"message_id": "filtered"`, 1)
+			// futureVersion представляет сообщение с версией уведомления, которую публичная лента не принимает.
+			futureVersion := strings.Replace(public, `"message_id": "public"`, `"message_id": "future-version"`, 1)
+			// malformed остаётся допустимым JSON, но содержит неверный тип поля message.text.
+			malformed := `{"message_id":"malformed","message":{"text":[]},"future":true}`
+			peer.send(t, ctx, notification("other-subscription", filtered))
+			peer.send(t, ctx, strings.Replace(notification("log-subscription", futureVersion), `"subscription_version":"1"`, `"subscription_version":"99"`, 1))
+			peer.send(t, ctx, notification("log-subscription", public))
+			// got проверяет, что точная подписка всё ещё доставляет сообщение в публичную ленту.
+			if got := awaitTwitchSignal(t, ctx, sink.messages); got.ProviderMessageID != "public" || got.Text != "привет" {
+				t.Fatalf("В ленту поступило другое сообщение: %+v", got)
+			}
+			peer.send(t, ctx, strings.Replace(notification("log-subscription", malformed), testTimestamp, "неверное время", 1))
+			// err и ok проверяют прежний повтор из-за несовместимого поля.
+			err := awaitTwitchSignal(t, ctx, finished)
+			_, ok := errors.AsType[*core.ChatReadRetry](err)
+			// status передаёт типизированную причину повтора независимо от её поля в ошибке.
+			status := sink.awaitState(t, ctx, core.ChatRetrying)
+			if !ok || status.reason != core.ChatReasonNetwork || len(sink.messages) != 0 {
+				t.Fatalf("Ошибка формы сообщения изменила исход чтения: %v", err)
+			}
+			awaitTwitchSignal(t, ctx, peer.closed)
+			if level == slog.LevelInfo {
+				if output.Len() != 0 {
+					t.Fatal("Записи о сообщениях появились при уровне INFO")
+				}
+				return
+			}
+			// records читает фактические строки журнала после завершения читателя.
+			records := json.NewDecoder(&output)
+			// index соответствует каждому полученному сообщению, payload хранит его точный JSON.
+			for index, payload := range []string{filtered, futureVersion, public, malformed} {
+				// record содержит одну запись обработчика JSON для сверки полей.
+				var record map[string]any
+				// decodeErr означает, что ожидаемая запись не поступила либо не читается.
+				if decodeErr := records.Decode(&record); decodeErr != nil {
+					t.Fatal(decodeErr)
+				}
+				if record["msg"] != "chat_message_received" || record["level"] != "DEBUG" || record["component"] != "chat" || record["provider"] != string(core.ChatTwitch) ||
+					record["stream_id"] != string(request.StreamID) || record["session_id"] != string(request.Key.Session.SessionID) ||
+					record["channel_id"] != testBroadcasterID || record["provider_message_id"] != []string{"filtered", "future-version", "public", "malformed"}[index] || record["payload"] != payload {
+					t.Fatalf("Запись %d потеряла идентификаторы или исходное сообщение: %v", index, record)
+				}
+			}
+			// extra позволяет обнаружить лишние записи об управляющих кадрах.
+			var extra map[string]any
+			// decodeErr равен EOF после четырёх ожидаемых записей.
+			if decodeErr := records.Decode(&extra); !errors.Is(decodeErr, io.EOF) {
+				t.Fatalf("Лишняя запись журнала: %v, %v", extra, decodeErr)
+			}
+		})
 	}
 }
 

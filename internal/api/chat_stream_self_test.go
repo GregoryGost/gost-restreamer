@@ -91,7 +91,8 @@ func TestChatStreamOpenAPI(t *testing.T) {
 }
 
 // newChatStreamSelfFixture поднимает штатный API и Manager на временной SQLite без внешних адаптеров.
-func newChatStreamSelfFixture(t *testing.T, limits core.ChatLimits) (*apiAcceptanceFixture, *api.API, *chat.Manager) {
+// limits ограничивает ресурсы чата, а необязательный первый элемент loggers принимает записи API.
+func newChatStreamSelfFixture(t *testing.T, limits core.ChatLimits, loggers ...*slog.Logger) (*apiAcceptanceFixture, *api.API, *chat.Manager) {
 	t.Helper()
 	// fixture владеет временной БД и общим Service для HTTP и наблюдателей чата.
 	fixture := newAPIAcceptanceFixture(t, nil)
@@ -109,9 +110,14 @@ func newChatStreamSelfFixture(t *testing.T, limits core.ChatLimits) (*apiAccepta
 			t.Error(err)
 		}
 	})
+	// logger по умолчанию отбрасывает записи, чтобы тесты без проверок журнала не печатали их.
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	if len(loggers) > 0 {
+		logger = loggers[0]
+	}
 	// handler содержит зарегистрированные маршруты и спецификацию, err сообщает об отказе сборки.
 	handler, err := api.New(api.Config{
-		Core: fixture.service, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		Core: fixture.service, Logger: logger,
 		Limits: fixture.limits, Chat: manager, ChatLimits: limits,
 	})
 	if err != nil {

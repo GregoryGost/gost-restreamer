@@ -3,6 +3,7 @@ package youtube
 
 import (
 	"crypto/tls"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -37,6 +38,8 @@ var (
 type Adapter struct {
 	// limits задаёт объём ответов, число параллельных запросов и сетевые сроки.
 	limits core.ChatLimits
+	// logger принимает местную диагностику полученных сообщений, если он задан.
+	logger *slog.Logger
 	// httpClient выполняет конечные запросы к YouTube Data API.
 	httpClient *http.Client
 	// restBase содержит базовый URL конечных запросов.
@@ -53,11 +56,17 @@ type Adapter struct {
 	quota projectQuota
 }
 
-// New создаёт адаптер без upstream-запросов. Некорректные limits и недоступный календарь
-// тихоокеанского времени отклоняются до запуска чтения.
-func New(limits core.ChatLimits) (*Adapter, error) {
-	if limits.Validate() != nil || limits.UpstreamHTTPBytes >= math.MaxInt64 {
+// New создаёт адаптер без upstream-запросов. Опциональный logger получает записи
+// о сообщениях чата. Некорректные limits и недоступный календарь тихоокеанского
+// времени отклоняются до запуска чтения.
+func New(limits core.ChatLimits, loggers ...*slog.Logger) (*Adapter, error) {
+	if limits.Validate() != nil || limits.UpstreamHTTPBytes >= math.MaxInt64 || len(loggers) > 1 {
 		return nil, core.ErrInvalid
+	}
+	// logger остаётся пустым, когда вызывающий не настроил диагностику сообщений.
+	var logger *slog.Logger
+	if len(loggers) == 1 {
+		logger = loggers[0]
 	}
 	// pacific задаёт календарную полночь Google с учётом переходов на летнее время.
 	// err сообщает о недоступности часового пояса в среде приложения.
@@ -91,6 +100,7 @@ func New(limits core.ChatLimits) (*Adapter, error) {
 	}
 	return &Adapter{
 		limits:          limits,
+		logger:          logger,
 		httpClient:      client,
 		restBase:        youtubeRESTBase,
 		grpcTarget:      youtubeGRPCTarget,

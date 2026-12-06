@@ -65,14 +65,14 @@ func (a *Adapter) Read(ctx context.Context, req core.ChatReadRequest, sink core.
 	// opening и stopOpening ограничивают соединение и первое приветствие.
 	opening, stopOpening := context.WithTimeout(ctx, a.limits.ConnectTimeout)
 	// conn и session описывают первый сокет, failure содержит безопасную причину отказа.
-	conn, session, failure := a.openEventSub(opening, a.socketURL)
+	conn, session, failure := a.openEventSub(opening, req, a.socketURL)
 	stopOpening()
 	if conn == nil {
 		return finishEventSub(ctx, req, sink, failure)
 	}
 
 	// socket начинает принимать кадры и отвечать на Ping до завершения Helix.
-	socket := a.startEventSubSocket(ctx, conn, session)
+	socket := a.startEventSubSocket(ctx, req, conn, session)
 	// subscribeCtx и stopSubscribe ограничивают запрос, включая ожидание HTTP-слота.
 	subscribeCtx, stopSubscribe := context.WithDeadline(ctx, socket.welcomeAt.Add(socket.keepalive))
 	// subscription устанавливает точную идентичность. failure и status описывают ответ Helix.
@@ -153,8 +153,9 @@ type eventSubSocket struct {
 
 // startEventSubSocket запускает приём кадров conn после проверенного session.
 // Пока Read ждёт Helix или перенос, библиотека может отвечать на Ping
-// в горутине приёма. Эта горутина ничего не публикует в sink.
-func (a *Adapter) startEventSubSocket(parent context.Context, conn *websocket.Conn, session eventSubSession) *eventSubSocket {
+// в горутине приёма. req связывает входные записи с читаемой сессией.
+// Передачей данных в sink управляет вызывающая горутина.
+func (a *Adapter) startEventSubSocket(parent context.Context, req core.ChatReadRequest, conn *websocket.Conn, session eventSubSession) *eventSubSocket {
 	// ctx и cancel принадлежат приёму на одном сокете.
 	ctx, cancel := context.WithCancel(parent)
 	// frames передаёт принятые кадры и причину последнего отказа владельцу.
@@ -167,7 +168,7 @@ func (a *Adapter) startEventSubSocket(parent context.Context, conn *websocket.Co
 		defer close(frames)
 		for ctx.Err() == nil {
 			// frame содержит один проверенный конверт. reason завершает цикл при отказе чтения.
-			frame, reason := readEventSubFrame(ctx, conn, a.limits.UpstreamMessageBytes)
+			frame, reason := a.readEventSubFrame(ctx, req, conn, a.limits.UpstreamMessageBytes)
 			select {
 			case frames <- eventSubPacket{frame: frame, reason: reason, observedAt: time.Now()}:
 			case <-ctx.Done():
@@ -233,7 +234,7 @@ func (a *Adapter) openHandover(grace context.Context, req core.ChatReadRequest, 
 	opening, cancel := context.WithTimeout(grace, a.limits.ConnectTimeout)
 	defer cancel()
 	// conn и session передают готовый сокет, failure объясняет отказ без платформенных данных.
-	conn, session, failure := a.openEventSub(opening, socketURL)
+	conn, session, failure := a.openEventSub(opening, req, socketURL)
 	if conn == nil && release != nil {
 		release()
 		release = nil
@@ -247,7 +248,8 @@ func (a *Adapter) openHandover(grace context.Context, req core.ChatReadRequest, 
 // останавливаются до возврата безопасного исхода. validationDue учитывает
 // время, уже проведённое в начальном рукопожатии и запросе подписки.
 func (a *Adapter) readSubscribed(ctx context.Context, req core.ChatReadRequest, sink core.ChatAdapterSink, socket *eventSubSocket, subscription eventSubSubscription, validationDue time.Time) (eventSubFailure, error) {
-	// working отменяет вспомогательный перенос и проверку токенов при выходе.
+	// working передаёт отмену переносу сокета и проверке токенов.
+	// cancel отменяет их контекст при выходе из readSubscribed.
 	working, cancel := context.WithCancel(ctx)
 	// workers ждёт запущенные в этом чтении операции и освобождение дополнительного слота.
 	var workers sync.WaitGroup
@@ -358,7 +360,7 @@ func (a *Adapter) readSubscribed(ctx context.Context, req core.ChatReadRequest, 
 			}
 			// old остаётся источником всех кадров, уже принятых до закрытия сокета.
 			old := socket
-			socket = a.startEventSubSocket(ctx, next.conn, next.session)
+			socket = a.startEventSubSocket(ctx, req, next.conn, next.session)
 			frames = socket.frames
 			_ = old.conn.CloseNow()
 			if next.release != nil {

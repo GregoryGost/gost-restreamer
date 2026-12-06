@@ -1,6 +1,7 @@
 package config
 
 import (
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -53,6 +54,8 @@ func TestYAMLScalarTypesAndMergedMappings(t *testing.T) {
 		{"executables:\n  ffmpeg: false\n", false},
 		{"logging:\n  level: INFO\n", true},
 		{"logging:\n  level: false\n", false},
+		{"logging:\n  max_records: false\n", false},
+		{"logging:\n  unknown: 1\n", false},
 		{"http: &settings\n  idle_timeout: 7s\n", true},
 		{"http:\n  <<: &settings {idle_timeout: 7s}\n", true},
 		{"http:\n  <<: &settings {unknown: 7s}\n", false},
@@ -75,6 +78,35 @@ func TestYAMLScalarTypesAndMergedMappings(t *testing.T) {
 				t.Fatalf("valid=%v: %v", tc.valid, err)
 			}
 		})
+	}
+}
+
+// TestLegacyLoggingKeysLoad проверяет совместимость установленного YAML с прежними ключами и
+// представление нового набора настроек журнала.
+func TestLegacyLoggingKeysLoad(t *testing.T) {
+	// path указывает конфигурацию с прежними типизированными полями журнала.
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	// yamlFile задаёт прежние малые бюджеты и выбранный уровень в синтаксисе установленного файла.
+	const yamlFile = "logging:\n  max_records: 1\n  max_bytes: 8\n  max_record_bytes: 1\n  shutdown_timeout: 1ms\n  level: DEBUG\n"
+	// err содержит отказ записи временной конфигурации.
+	if err := os.WriteFile(path, []byte(yamlFile), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// cfg получает настройки установленного файла, а err сообщает о результате строгой загрузки.
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Logging.Level != slog.LevelDebug {
+		t.Fatalf("уровень прежней конфигурации изменён: %v", cfg.Logging.Level)
+	}
+	// defaults содержит YAML настроек журнала по умолчанию, а err сообщает об отказе сериализации.
+	defaults, err := yaml.Marshal(Default().Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(defaults) != "level: INFO\n" {
+		t.Fatalf("неверные настройки журнала по умолчанию: %s", defaults)
 	}
 }
 

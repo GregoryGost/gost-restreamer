@@ -314,8 +314,10 @@ func TestHelperOperationContention(t *testing.T) {
 		h := startStandaloneHelper(t, s, id, nil)
 		h.requireWaiting(t)
 		_ = h.lifeline.Close()
-		if err = h.wait(t); err == nil {
-			t.Fatal("отмена ожидания gate не отклонила helper")
+		// exit содержит код штатной отмены helper, ok подтверждает возврат из реального процесса.
+		exit, ok := errors.AsType[*exec.ExitError](h.wait(t))
+		if !ok || exit.ExitCode() != HelperCanceledBeforeStartExitCode {
+			t.Fatalf("ожидался код штатной отмены helper, получено %v", exit)
 		}
 		requireOperationState(t, s, id, closed)
 		if _, err = os.Stat(marker); !errors.Is(err, os.ErrNotExist) {

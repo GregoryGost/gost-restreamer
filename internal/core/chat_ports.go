@@ -299,6 +299,8 @@ type ChatReadRequest struct {
 	Token ChatWorkerToken
 	// Key задаёт точную Session/provider/account/chat идентичность общего reader.
 	Key ChatWorkerKey
+	// StreamID связывает локальную диагностику чтения с потоком родительской сессии.
+	StreamID ID
 	// Credentials содержит серверный полный набор и никогда не публикуется в событиях.
 	Credentials ChatCredentials
 	// ResumeToken содержит позицию последнего обработанного пакета того же логического читателя.

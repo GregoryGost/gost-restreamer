@@ -14,6 +14,58 @@ import (
 	"github.com/GregoryGost/gost-restreamer/internal/monitoring/logging"
 )
 
+// stoppedSource сохраняет исходную ошибку прекращённого источника с отметкой для журнала группы.
+type stoppedSource struct {
+	// error сохраняет текст исходной причины.
+	error
+}
+
+// Unwrap сохраняет доступ к исходной ошибке остановленного источника.
+func (err stoppedSource) Unwrap() error { return err.error }
+
+// sourceFailure передаёт ошибку err в Switcher. expected отмечает подтверждённую причину отмены.
+func sourceFailure(err error, expected bool) error {
+	if expected && err != nil {
+		return stoppedSource{err}
+	}
+	return err
+}
+
+// ownerSourceFailure отмечает точный отказ err из-за отозванного допуска g.
+// Отзыв может стать известен раньше отмены контекста группы.
+func (g *Group) ownerSourceFailure(err error) error {
+	return sourceFailure(err, err == core.ErrStale && g.owner != nil && !g.owner.Valid())
+}
+
+// switchShutdownDetail проверяет причину err в статусе Switcher. canceled сообщает об отмене
+// контекста группы. Отмеченные исходы источников уже содержат подтверждённую причину остановки.
+// ErrUnavailable обрамляет причины источников, каждая из которых проверяется.
+func switchShutdownDetail(err error, canceled bool) bool {
+	// joined предоставляет причины общего статуса, ok подтверждает наличие составной ошибки.
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		// causes содержит состояние доступности Switcher и причины отдельных источников.
+		causes := joined.Unwrap()
+		if len(causes) > 1 && causes[0] == ErrUnavailable {
+			// cause содержит очередную причину отказа отдельного источника.
+			for _, cause := range causes[1:] {
+				if !sourceShutdownDetail(cause, canceled) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return sourceShutdownDetail(err, canceled)
+}
+
+// sourceShutdownDetail признаёт точный исход err, уже отмеченный источником, либо обычное
+// закрытие ресурсов, если canceled подтверждает отмену группы.
+func sourceShutdownDetail(err error, canceled bool) bool {
+	// marked показывает, что источник сам определил причину своего завершения.
+	_, marked := err.(stoppedSource)
+	return marked || canceled && (err == media.ErrRouterClosed || ffmpeg.IsShutdownDetail(err))
+}
+
 // Переносит время, число видеокадров, полезные байты и насыщение в исходные счётчики расчёта скорости.
 func rawCounters(s media.CounterSnapshot) monitoring.RawCounters {
 	return monitoring.RawCounters{SampledAt: s.SampledAt, VideoFrames: s.VideoFrames, PayloadBytes: s.PayloadBytes, Saturated: s.Saturated}
@@ -29,8 +81,8 @@ func (g *Group) ffmpegLogger(observer *core.FFmpegObserver, role core.FFmpegRole
 		"group_instance_id", g.observer.Token(), "worker_instance_id", observer.Token(), "worker_role", role)
 }
 
-// drainDiagnostics читает до EOF независимо от отмены медиапотока.
-// Logger принадлежит одному Supervisor; очередь сохраняет локальные номера попыток.
+// drainDiagnostics читает до EOF независимо от отмены медиапотока. Полный stdout пишет на DEBUG;
+// сообщения команды и stderr сохраняют уровень INFO. Logger принадлежит одному Supervisor.
 func (g *Group) drainDiagnostics(s *ffmpeg.Supervisor, logger *slog.Logger) <-chan struct{} {
 	// done закрывается после полного дочитывания диагностики Supervisor.
 	done := make(chan struct{})
@@ -49,7 +101,12 @@ func (g *Group) drainDiagnostics(s *ffmpeg.Supervisor, logger *slog.Logger) <-ch
 			if logger == nil {
 				continue
 			}
-			logger.LogAttrs(context.Background(), slog.LevelInfo, "ffmpeg_diagnostic", slog.String("operation", d.Kind),
+			// level сохраняет прежний уровень сообщений команды и stderr и снижает только поток stdout.
+			level := slog.LevelInfo
+			if d.Kind == "stdout" {
+				level = slog.LevelDebug
+			}
+			logger.LogAttrs(context.Background(), level, "ffmpeg_diagnostic", slog.String("operation", d.Kind),
 				slog.Time("observed_at", d.Time), slog.Uint64("attempt", d.Attempt), slog.Uint64("sequence", d.Sequence),
 				logging.Binary("data", d.Data), slog.Any("argv", d.Args), slog.String("message", d.Message))
 		}
@@ -114,7 +171,7 @@ func (g *Group) observeFFmpegCompletion(binding *attemptBinding, failure error, 
 }
 
 // Возвращает обработчик итога только текущей локальной попытки; поздний результат другого номера
-// пропускается, а ошибка очистки сохраняется и при остановке.
+// пропускается, очистка сохраняется, а DEBUG требует отдельного подтверждения штатной отмены.
 func (g *Group) observeAttemptResult(binding *atomic.Pointer[attemptBinding]) func(ffmpeg.AttemptResult) {
 	return func(result ffmpeg.AttemptResult) {
 		// Принимает результат только совпадающей физической попытки, публикует её завершение и ошибки; при
@@ -133,8 +190,12 @@ func (g *Group) observeAttemptResult(binding *atomic.Pointer[attemptBinding]) fu
 			failure = result.CleanupErr
 		}
 		g.observeFFmpegCompletion(owner, failure, result.Stopped)
-		if owner.logger != nil && (result.Err != nil || result.CleanupErr != nil) {
-			owner.logger.Error("ffmpeg_attempt", "operation", "attempt_result", "error", result.Err, "cleanup_error", result.CleanupErr, "stopped", result.Stopped)
+		if owner.logger != nil && (result.Err != nil || result.CleanupErr != nil || result.DiagnosticErr != nil) {
+			if result.ExpectedStop && result.CleanupErr == nil && result.DiagnosticErr == nil {
+				owner.logger.Debug("ffmpeg_attempt", "operation", "attempt_result", "error", result.Err, "cleanup_error", result.CleanupErr, "diagnostic_error", result.DiagnosticErr, "stopped", result.Stopped)
+			} else {
+				owner.logger.Error("ffmpeg_attempt", "operation", "attempt_result", "error", result.Err, "cleanup_error", result.CleanupErr, "diagnostic_error", result.DiagnosticErr, "stopped", result.Stopped)
+			}
 		}
 	}
 }

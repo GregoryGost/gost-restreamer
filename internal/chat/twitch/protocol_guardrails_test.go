@@ -394,7 +394,7 @@ func TestEventSubAppliesRateLimitBeforeWebSocketUpgrade(t *testing.T) {
 		return response, nil
 	})
 	// conn остаётся пустым, failure содержит указание отложить следующий запрос.
-	conn, _, failure := adapter.openEventSub(t.Context(), adapter.socketURL)
+	conn, _, failure := adapter.openEventSub(t.Context(), core.ChatReadRequest{}, adapter.socketURL)
 	if conn != nil || failure.state != core.ChatRetrying || failure.reason != core.ChatReasonQuota ||
 		failure.retryAfter < 31*time.Second || failure.retryAfter > 32*time.Second {
 		t.Fatalf("HTTP-ограничение рукопожатия обработано неверно: %+v", failure)

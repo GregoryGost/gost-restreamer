@@ -18,26 +18,17 @@ import (
 type acceptanceService struct {
 	// wait выполняет настроенный тестом сценарий обслуживания до отмены или отказа.
 	wait func(context.Context) error
-	// shutdown выполняет настроенный тестом сценарий освобождения сервиса, включая намеренное
+	// shutdown выполняет настроенный тестом сценарий остановки с причиной, включая намеренное
 	// зависание.
-	shutdown func(context.Context) error
-	// mu защищает список зарегистрированных ошибок при обращении из горутин CLI.
-	mu sync.Mutex
-	// logged сохраняет переданные CLI ошибки для проверки единственного пути журналирования.
-	logged []error
+	shutdown func(context.Context, error) error
 }
 
 // Wait вызывает настроенный тестом сценарий ожидания сервиса.
 func (a *acceptanceService) Wait(ctx context.Context) error { return a.wait(ctx) }
 
-// Shutdown передаёт контекст настроенному сценарию остановки, включая управляемое зависание.
-func (a *acceptanceService) Shutdown(ctx context.Context) error { return a.shutdown(ctx) }
-
-// LogError сохраняет ошибки под блокировкой для проверки поведения CLI.
-func (a *acceptanceService) LogError(err error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.logged = append(a.logged, err)
+// ShutdownWithError передаёт контекст ctx и причину failure настроенному сценарию остановки.
+func (a *acceptanceService) ShutdownWithError(ctx context.Context, failure error) error {
+	return a.shutdown(ctx, failure)
 }
 
 // Проверяет отклонение неизвестных, позиционных и незавершённых аргументов до загрузки конфигурации.
@@ -107,9 +98,12 @@ func TestAcceptanceCLIPropagatesExactPathAndUsesIndependentShutdown(t *testing.T
 			<-ctx.Done()
 			return ctx.Err()
 		},
-		shutdown: func(ctx context.Context) error {
-			// Проверяет, что остановка получает ещё действующий контекст с отдельным сроком.
+		shutdown: func(ctx context.Context, failure error) error {
+			// Проверяет свежий контекст остановки и отсутствие ошибки при штатной отмене.
 
+			if failure != nil {
+				t.Errorf("штатная остановка получила причину отказа: %v", failure)
+			}
 			// deadline показывает наличие конечного срока у контекста, переданного в
 			// Shutdown.
 			_, deadline := ctx.Deadline()
@@ -168,13 +162,12 @@ func TestAcceptanceCLIPropagatesExactPathAndUsesIndependentShutdown(t *testing.T
 	}
 }
 
-// Проверяет, что внешний срок CLI завершает ожидание даже при синхронно зависших запуске или остановке
-// без второго вывода в stderr.
-func TestAcceptanceCLIOuterDeadlineBoundsUncooperativeStartAndClose(t *testing.T) {
-	// stage выбирает намеренно зависшую операцию: создание приложения или его остановку.
+// Проверяет внешний срок CLI при зависании запуска или остановки с записью причины.
+func TestAcceptanceCLIOuterDeadlineBoundsUncooperativeOperations(t *testing.T) {
+	// stage выбирает зависшую операцию запуска или остановки приложения.
 	for _, stage := range []string{"startup", "shutdown"} {
 		t.Run(stage, func(t *testing.T) {
-			// Проверяет ограничение внешним сроком для выбранной зависшей стадии запуска или остановки.
+			// Проверяет ограничение внешним сроком для выбранной зависшей операции.
 
 			// c задаёт короткие независимые сроки запуска и остановки для проверки внешнего
 			// ограничения CLI.
@@ -216,9 +209,12 @@ func TestAcceptanceCLIOuterDeadlineBoundsUncooperativeStartAndClose(t *testing.T
 					// Имитирует ошибку Serve, переводящую CLI к остановке сервиса.
 					return failure
 				},
-				shutdown: func(ctx context.Context) error {
-					// Блокирует остановку до явного освобождения, игнорируя отмену её контекста.
+				shutdown: func(ctx context.Context, cause error) error {
+					// Проверяет передачу причины и моделирует зависшую остановку для внешнего срока.
 
+					if !errors.Is(cause, failure) {
+						t.Errorf("остановка потеряла причину завершения: %v", cause)
+					}
 					close(entered)
 					<-released
 					close(joined)
@@ -314,9 +310,12 @@ func TestAcceptanceCLICanceledBootstrapWaitsForPartialOwnerCleanup(t *testing.T)
 			t.Error("CLI ожидал Serve после отменённого startup")
 			return errors.New("не должен вызываться")
 		},
-		shutdown: func(ctx context.Context) error {
-			// Подтверждает получение свежего ограниченного контекста и завершение очистки частичного владельца.
+		shutdown: func(ctx context.Context, failure error) error {
+			// Проверяет причину отмены запуска и свежий ограниченный контекст частичной очистки.
 
+			if !errors.Is(failure, context.Canceled) {
+				t.Errorf("потеряна причина частичного запуска: %v", failure)
+			}
 			// bounded показывает наличие срока у контекста очистки частичного сервиса.
 			_, bounded := ctx.Deadline()
 			fresh = bounded && ctx.Err() == nil

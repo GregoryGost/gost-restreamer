@@ -22,12 +22,9 @@ type service interface {
 	// Wait ждёт отмены рабочего контекста либо отказа обслуживания, не освобождая общие ресурсы сервиса.
 	Wait(context.Context) error
 
-	// Shutdown запрашивает остановку и ждёт освобождения принадлежащих сервису ресурсов в переданном
-	// контексте; CLI дополнительно ограничивает сам вызов внешним сроком.
-	Shutdown(context.Context) error
-
-	// LogError передаёт ошибку единственному журналу сервиса без создания второго получателя stderr.
-	LogError(error)
+	// ShutdownWithError запрашивает остановку и передаёт её ненулевую причину журналу сервиса.
+	// CLI дополнительно ограничивает ожидание вызова внешним сроком.
+	ShutdownWithError(context.Context, error) error
 }
 
 // commandDependencies позволяет CLI подставлять загрузку конфигурации и запуск приложения при проверках.
@@ -183,18 +180,15 @@ func runWithOutput(ctx context.Context, args []string, stdout, stderr io.Writer,
 		}
 		return 1
 	}
-	// failed учитывает ошибки запуска, обслуживания и остановки при выборе итогового кода CLI.
-	failed := current.err != nil
-	if failed {
-		current.app.LogError(current.err)
-	} else {
-		err = current.app.Wait(ctx)
-		if err != nil && !errors.Is(err, context.Canceled) {
-			current.app.LogError(err)
-			failed = true
+	// failure сохраняет ошибку запуска или обслуживания для журнала и итогового кода CLI.
+	failure := current.err
+	if failure == nil {
+		// waitErr содержит результат обслуживания. Штатная отмена не требует записи об ошибке.
+		if waitErr := current.app.Wait(ctx); waitErr != nil && !errors.Is(waitErr, context.Canceled) {
+			failure = waitErr
 		}
 	}
-	// Внешний срок ограничивает даже синхронный Close, не завершающийся по ctx.
+	// Внешний срок ограничивает ожидание общей операции остановки с записью причины.
 	if shutdown == nil {
 		shutdown, stop = context.WithTimeout(context.Background(), c.Lifecycle.ShutdownTimeout)
 		defer stop()
@@ -202,19 +196,15 @@ func runWithOutput(ctx context.Context, args []string, stdout, stderr io.Writer,
 	// closed передаёт итог остановки, пока CLI отдельно ограничивает ожидание внешним сроком.
 	closed := make(chan error, 1)
 	go func() {
-		// Передаёт результат остановки в буферизованный канал, пока CLI отдельно следит за внешним сроком
-		// завершения.
-		closed <- current.app.Shutdown(shutdown)
+		// Передаёт причину приложению и публикует результат остановки для CLI.
+		closed <- current.app.ShutdownWithError(shutdown, failure)
 	}()
 	select {
 	case err = <-closed:
-		if err != nil {
-			failed = true
-		}
 	case <-shutdown.Done():
 		return 1
 	}
-	if failed {
+	if failure != nil || err != nil {
 		return 1
 	}
 	return 0

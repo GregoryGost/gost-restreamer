@@ -3,288 +3,180 @@ package logging
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
-// testConfig задаёт конечную очередь и включает DEBUG для проверки всех диагностических полей.
-func testConfig() Config {
-	return Config{MaxRecords: 8, MaxBytes: 16384, MaxRecordBytes: 4096, ShutdownTimeout: time.Second, Level: slog.LevelDebug}
-}
-
-// Проверяет сохранение полных синтетических значений, структуры argv и обратимых бинарных данных после
-// изменения исходного буфера.
-func TestJSONPreservesFullValuesAndImmutableBinary(t *testing.T) {
-	// out сохраняет настоящий JSON-вывод для проверки полных значений и корреляции.
-	var out bytes.Buffer
-	// s содержит журнал с DEBUG-порогом; err содержит отказ создания тестового Sink.
-	s, err := New(testConfig(), &out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// payload содержит бинарные байты, которые изменяются после допуска для проверки собственной
-	// копии записи.
-	payload := []byte{0, 0xff, '\n', 'x', 0x80}
-	s.Logger().With("component", "ffmpeg", "stream_id", "stream-1", "session_id", "session-1").WithGroup("diagnostic").Info("worker_diagnostic", "operation", "stderr", "token", "synthetic-token+/=full", "header", "Bearer synthetic-header:full", "payload", "synthetic-payload\nwith\u0000tail", "argv", []string{"ffmpeg", "rtmps://synthetic.invalid/live?key=full"}, Binary("raw", payload))
-	payload[0] = 7
-	// err содержит результат полного закрытия журнала перед чтением JSON.
-	if err := s.Close(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	// record принимает поля выведенной JSON-записи с вложенной диагностикой.
-	var record map[string]any
-	// err содержит отказ разбора JSON настоящего вывода журнала.
-	if err := json.Unmarshal(out.Bytes(), &record); err != nil {
-		t.Fatal(err)
-	}
-	if record["msg"] != "worker_diagnostic" || record["component"] != "ffmpeg" || record["stream_id"] != "stream-1" || record["session_id"] != "session-1" || record["level"] != "INFO" {
-		t.Fatal("утрачены поля корреляции")
-	}
-	// d содержит вложенные поля diagnostic для проверки полных синтетических значений.
-	d := record["diagnostic"].(map[string]any)
-	if d["token"] != "synthetic-token+/=full" || d["header"] != "Bearer synthetic-header:full" || d["payload"] != "synthetic-payload\nwith\u0000tail" || d["operation"] != "stderr" {
-		t.Fatal("значения журнала изменены")
-	}
-	// argv содержит выведенный JSON-массив аргументов для проверки структуры и точных строк.
-	argv := d["argv"].([]any)
-	if len(argv) != 2 || argv[1] != "rtmps://synthetic.invalid/live?key=full" {
-		t.Fatal("аргументы не сохранены массивом")
-	}
-	// raw содержит описание обратимого кодирования бинарной диагностики.
-	raw := d["raw"].(map[string]any)
-	// decoded содержит восстановленные байты диагностики для сравнения с исходным содержимым до
-	// мутации.
-	decoded, err := base64.StdEncoding.DecodeString(raw["bytes"].(string))
-	if err != nil || raw["encoding"] != "base64" || !bytes.Equal(decoded, []byte{0, 0xff, '\n', 'x', 0x80}) {
-		t.Fatal("бинарная диагностика необратима")
-	}
-	// stats содержит итоговые счётчики единственной записи после полного закрытия.
-	if stats := s.Stats(); stats.Accepted != 1 || stats.Written != 1 || stats.RetainedBytes != 0 || stats.RetainedRecords != 0 {
-		t.Fatalf("неверные счётчики: %+v", stats)
-	}
-}
-
-// blockedWriter удерживает физический Write до разрешения теста, сохраняя принятые байты после
-// освобождения.
+// blockedWriter удерживает физический Write до разрешения теста и сохраняет запись после него.
 type blockedWriter struct {
-	// entered сообщает о начале физической записи без блокировки писателя на уведомлении.
+	// entered сообщает о входе в физический Write.
 	entered chan struct{}
-	// release разрешает заблокированной физической записи продолжиться.
+	// release разрешает физической записи продолжиться.
 	release chan struct{}
-	// out накапливает байты, реально переданные после снятия блокировки.
+	// out накапливает данные после снятия блокировки.
 	out bytes.Buffer
 }
 
-// Write удерживает физическую запись до явного разрешения теста и сообщает о её начале.
-func (w *blockedWriter) Write(p []byte) (int, error) {
+// Write сообщает о входе, ждёт разрешения теста и затем сохраняет переданные байты.
+func (w *blockedWriter) Write(data []byte) (int, error) {
 	select {
 	case w.entered <- struct{}{}:
 	default:
 	}
 	<-w.release
-	return w.out.Write(p)
+	return w.out.Write(data)
 }
 
-// Проверяет общий бюджет ожидающих и выполняемой записей, целостность потерь и сохранение
-// незавершённого владельца до освобождения получателя.
-func TestBlockedSinkBoundsWholeRecordsAndKeepsPendingOwner(t *testing.T) {
+// TestSlowWriterBlocksLogCallAndKeepsPendingOwner проверяет ожидание вывода, позднее завершение
+// после истечения срока и полную запись полезной нагрузки больше прежнего лимита.
+func TestSlowWriterBlocksLogCallAndKeepsPendingOwner(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		// Проверяет предел целых записей и сохранение незавершённого владельца при заблокированном физическом
-		// получателе.
+		// В виртуальном времени тест удерживает синхронную запись и дожидается её после Close.
 
-		// c задаёт очередь из двух записей, включая находящуюся у физического получателя.
-		c := testConfig()
-		c.MaxRecords = 2
-		// w создаёт управляемого медленного получателя для проверки общих бюджетов.
-		w := &blockedWriter{entered: make(chan struct{}, 1), release: make(chan struct{})}
-		// s содержит журнал с заблокированным получателем; err содержит отказ создания.
-		s, err := New(c, w)
+		// writer удерживает stdout до явного освобождения тестом.
+		writer := &blockedWriter{entered: make(chan struct{}, 1), release: make(chan struct{})}
+		// sink содержит синхронный журнал, а err сообщает о его проверке при создании.
+		sink, err := New(Config{}, writer, io.Discard)
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.Logger().Info("first", "payload", "complete-one")
-		<-w.entered
-		s.Logger().Info("second", "payload", "complete-two")
-		s.Logger().Info("third")
-		s.Logger().Info("oversized", "payload", strings.Repeat("x", int(c.MaxRecordBytes)))
-		// stats содержит счётчики после двух допусков, одного переполнения и одной слишком
-		// большой записи.
-		stats := s.Stats()
-		if stats.RetainedRecords != 2 || stats.RetainedBytes > c.MaxBytes || stats.Overflow != 1 || stats.Oversized != 1 || stats.Accepted != 2 {
-			t.Fatalf("бюджет записей нарушен: %+v", stats)
-		}
-		// err содержит результат закрытия при удерживаемом Write, ожидаются ErrPending и
-		// истечение срока.
-		if err := s.Close(context.Background()); !errors.Is(err, ErrPending) || !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("зависший Sink не отражён: %v", err)
-		}
+		defer func() {
+			// Освобождает заблокированный Write и завершает журнал даже при ошибке проверки.
+			select {
+			case <-writer.release:
+			default:
+				close(writer.release)
+			}
+			_ = sink.Close(context.Background())
+		}()
+		// payload превышает прежний предел записи в 1 МиБ и заканчивается проверяемой строкой.
+		payload := strings.Repeat("x", 1<<20) + "\nполное окончание"
+		// returned подтверждает, что обычный вызов slog вернулся вызывающему коду.
+		returned := make(chan struct{})
+		go func() {
+			// Записывает большие данные и подтверждает возврат из Log после физического Write.
+			sink.Logger().Info("long_record", "payload", payload)
+			close(returned)
+		}()
+		<-writer.entered
+		synctest.Wait()
 		select {
-		case <-s.Done():
-			t.Fatal("ложное подтверждение физического завершения")
+		case <-returned:
+			t.Fatal("вызов журнала завершился до освобождения вывода")
 		default:
 		}
-		s.Logger().Info("closed")
-		if s.Stats().Closed != 1 {
-			t.Fatal("закрытый допуск не учитывает потерю")
+
+		// ctx задаёт срок одной попытки Close. cancel освобождает его таймер.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		// err содержит результат ожидания удерживаемой записи до истечения срока.
+		if err := sink.Close(ctx); !errors.Is(err, ErrPending) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("ожидание остановки при заблокированном выводе: %v", err)
 		}
-		close(w.release)
-		// err содержит итог повторного закрытия после освобождения физического получателя.
-		if err := s.Close(context.Background()); err != nil {
+		select {
+		case <-sink.Done():
+			t.Fatal("журнал сообщил о завершении при заблокированном выводе")
+		default:
+		}
+		sink.Logger().Info("after_close")
+		close(writer.release)
+		<-returned
+		// err содержит итог повторного ожидания после физической записи.
+		if err := sink.Close(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		// lines содержит фактически записанные JSON-строки для проверки порядка и целостности
-		// двух допущенных сообщений.
-		lines := bytes.Split(bytes.TrimSpace(w.out.Bytes()), []byte{'\n'})
-		if len(lines) != 2 || !bytes.Contains(lines[0], []byte("complete-one")) || !bytes.Contains(lines[1], []byte("complete-two")) {
-			t.Fatal("записи потеряли атомарность или порядок")
+		<-sink.Done()
+		// record принимает единственный JSON-объект после завершения операции записи.
+		var record map[string]any
+		// err содержит отказ разбора целой записи. Повторный JSON-объект тоже вызовет ошибку.
+		if err := json.Unmarshal(writer.out.Bytes(), &record); err != nil {
+			t.Fatal(err)
+		}
+		if record["msg"] != "long_record" || record["payload"] != payload {
+			t.Fatal("журнал изменил данные большой записи")
 		}
 	})
 }
 
-// failureWriter имитирует отказ получателя или короткую запись без явной ошибки.
-type failureWriter struct { /* short выбирает короткую запись вместо io.ErrClosedPipe. */
+// failureWriter имитирует отказ физического получателя или короткую запись без явной ошибки.
+type failureWriter struct {
+	// short выбирает короткую запись вместо io.ErrClosedPipe.
 	short bool
 }
 
-// Write имитирует короткую запись без ошибки либо отказ закрытого канала для проверки физического
-// получателя.
-func (w failureWriter) Write(p []byte) (int, error) {
+// Write имитирует короткую запись без ошибки либо отказ закрытого канала.
+func (w failureWriter) Write(data []byte) (int, error) {
 	if w.short {
-		return len(p) - 1, nil
+		return len(data) - 1, nil
 	}
 	return 0, io.ErrClosedPipe
 }
 
-// Проверяет сохранение ошибок получателя, освобождение бюджета и отсутствие повторной записи при
-// повторном Close.
+// TestWriterFailuresAndRepeatedLifecycle проверяет сохранение отказа выбранного потока для
+// повторного Close и отсутствие повтора в другом потоке.
 func TestWriterFailuresAndRepeatedLifecycle(t *testing.T) {
-	// short задаёт очередной вид физического отказа для повторных жизненных циклов журнала.
+	// short задаёт вид физического отказа для повторных жизненных циклов журнала.
 	for _, short := range []bool{false, true} {
 		for range 3 {
-			// s содержит очередной журнал с неисправным получателем; err содержит отказ
-			// создания.
-			s, err := New(testConfig(), failureWriter{short: short})
+			// stdout принимает возможный ошибочный повтор после отказа stderr.
+			var stdout bytes.Buffer
+			// sink содержит журнал с неисправным stderr, а err сообщает об отказе создания.
+			sink, err := New(Config{}, &stdout, failureWriter{short: short})
 			if err != nil {
 				t.Fatal(err)
 			}
-			s.Logger().Error("failure")
-			// want задаёт ожидаемую ошибку получателя либо обнаруженной короткой записи.
+			sink.Logger().Error("failure")
+			// want задаёт ожидаемую ошибку получателя или обнаруженной короткой записи.
 			want := io.ErrClosedPipe
 			if short {
 				want = io.ErrShortWrite
 			}
-			// err содержит результат первого Close для проверки сохранения ошибки физической
-			// записи.
-			if err := s.Close(context.Background()); !errors.Is(err, want) {
-				t.Fatalf("ошибка io.Writer потеряна: %v", err)
+			for range 2 {
+				// err содержит начальный или повторный итог Close с той же ошибкой записи.
+				if err := sink.Close(context.Background()); !errors.Is(err, want) {
+					t.Fatalf("ошибка io.Writer потеряна: %v", err)
+				}
 			}
-			if s.Stats().WriterErrors != 1 || s.Stats().RetainedRecords != 0 {
-				t.Fatal("ошибка не освобождает бюджет")
-			}
-			// err содержит результат повторного Close, который должен сохранить ту же ошибку
-			// без новой записи.
-			if err := s.Close(context.Background()); !errors.Is(err, want) {
-				t.Fatal(err)
+			<-sink.Done()
+			if stdout.Len() != 0 {
+				t.Fatal("после отказа stderr запись появилась в stdout")
 			}
 		}
 	}
 }
 
-// Проверяет учёт выполняемой записи в байтовом бюджете и возврат ErrPending при отменённом ожидании.
-func TestByteBudgetAndCancellation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		// Проверяет байтовый бюджет с учётом выполняющейся записи и отмену ожидания закрытия журнала.
-
-		// c задаёт байтовый бюджет, в который помещается одна удерживаемая полная запись.
-		c := testConfig()
-		c.MaxBytes = 512
-		c.MaxRecordBytes = 512
-		// w удерживает первую физическую запись, чтобы её байты оставались занятыми.
-		w := &blockedWriter{entered: make(chan struct{}, 1), release: make(chan struct{})}
-		// s содержит журнал для проверки байтового переполнения; err содержит отказ создания.
-		s, err := New(c, w)
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.Logger().Info("first", "payload", strings.Repeat("x", 250))
-		<-w.entered
-		s.Logger().Info("second", "payload", strings.Repeat("x", 250))
-		if s.Stats().Overflow != 1 || s.Stats().RetainedRecords != 1 {
-			t.Fatal("байтовый лимит не учитывает выполняющуюся запись")
-		}
-		// ctx задаёт немедленно отменённое ожидание Close; cancel отменяет его перед вызовом.
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		// err содержит отказ отменённого ожидания с ErrPending без подтверждения завершения
-		// писателя.
-		if err := s.Close(ctx); !errors.Is(err, context.Canceled) || !errors.Is(err, ErrPending) {
-			t.Fatal(err)
-		}
-		close(w.release)
-		// err содержит итог закрытия после освобождения первой физической записи.
-		if err := s.Close(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-	})
-}
-
-// Проверяет недопустимые пределы и отсутствие получателя, а также подавление INFO настроенным порогом
-// WARN.
-func TestConfigAndLevel(t *testing.T) {
-	// c задаёт очередную недопустимую конфигурацию очереди журнала.
-	for _, c := range []Config{{}, {MaxRecords: 1, MaxBytes: 1, MaxRecordBytes: 2, ShutdownTimeout: time.Second}} {
-		// err содержит отказ создания журнала с недопустимыми бюджетами.
-		if _, err := New(c, io.Discard); !errors.Is(err, ErrInvalid) {
-			t.Fatal(err)
-		}
-	}
-	// err содержит отказ создания журнала без физического получателя.
-	if _, err := New(testConfig(), nil); !errors.Is(err, ErrInvalid) {
+// TestNewRequiresBothStreams проверяет отказ создания при отсутствии stdout или stderr.
+func TestNewRequiresBothStreams(t *testing.T) {
+	// err содержит результат создания журнала без stdout.
+	if _, err := New(Config{}, nil, io.Discard); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
-	// out сохраняет возможный вывод INFO, который должен быть подавлен порогом WARN.
-	var out bytes.Buffer
-	// c задаёт допустимые бюджеты и порог WARN для проверки фильтра уровня.
-	c := testConfig()
-	c.Level = slog.LevelWarn
-	// s содержит журнал с WARN-порогом; err содержит отказ его создания.
-	s, err := New(c, &out)
-	if err != nil {
+	// err содержит результат создания журнала без stderr.
+	if _, err := New(Config{}, io.Discard, nil); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
-	}
-	s.Logger().Info("ignored")
-	// err содержит итог закрытия журнала, который не должен принять или вывести INFO.
-	if err := s.Close(context.Background()); err != nil || out.Len() != 0 || s.Stats().Accepted != 0 {
-		t.Fatal("уровень журнала не соблюдён")
 	}
 }
 
-// Проверяет запрет второго владельца stderr до завершения первого и повторное получение владения после
-// подтверждённого завершения.
-func TestStderrHasOneOwnerUntilJoin(t *testing.T) {
-	// err содержит отказ попытки занять stderr с недопустимой конфигурацией.
-	if _, err := NewStderr(Config{}); !errors.Is(err, ErrInvalid) {
-		t.Fatal(err)
-	}
+// TestStandardStreamsHaveOneOwnerUntilJoin проверяет единственного владельца стандартных потоков
+// и повторное получение владения после подтверждённого завершения.
+func TestStandardStreamsHaveOneOwnerUntilJoin(t *testing.T) {
 	for range 2 {
-		// s содержит единственного текущего владельца stderr; err содержит отказ его создания.
-		s, err := NewStderr(testConfig())
+		// sink получает стандартные потоки, а err сообщает о невозможности занять их.
+		sink, err := NewStandard(Config{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		// err содержит отказ второго владельца stderr, ожидается ErrBusy.
-		if _, err := NewStderr(testConfig()); !errors.Is(err, ErrBusy) {
-			t.Fatal("создан второй владелец stderr")
+		// err содержит отказ зарегистрировать второго одновременного владельца.
+		if _, err := NewStandard(Config{}); !errors.Is(err, ErrBusy) {
+			t.Fatal("создан второй владелец стандартных потоков")
 		}
-		// err содержит итог завершения владельца stderr до следующего цикла получения.
-		if err := s.Close(context.Background()); err != nil {
+		// err содержит итог завершения владельца до следующего цикла получения потоков.
+		if err := sink.Close(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 	}

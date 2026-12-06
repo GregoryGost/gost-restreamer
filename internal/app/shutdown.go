@@ -182,9 +182,17 @@ func (a *Application) waitOwners(ctx context.Context, owners ...*stopOwner) bool
 	return joined
 }
 
-// Shutdown ограничивает ожидание даже для синхронного Close, который не уважает ctx.
-// Неоконченные операции остаются у Application и наблюдаются повторным вызовом.
+// Shutdown останавливает приложение в пределах ctx. Повторный вызов ждёт сохранённые операции,
+// которые продолжили работу после истечения срока.
 func (a *Application) Shutdown(ctx context.Context) error {
+	return a.ShutdownWithError(ctx, nil)
+}
+
+// ShutdownWithError останавливает приложение в пределах ctx и настроенного срока остановки.
+// Ненулевая failure передаётся в журнал при первом вызове с причиной, пока журнал открыт.
+// Зависшая запись не задерживает запрос остановки других владельцев. Журнал закрывается после
+// завершения пользователей и записей запуска и остановки. Повторный вызов ждёт ту же запись.
+func (a *Application) ShutdownWithError(ctx context.Context, failure error) error {
 	if ctx == nil {
 		return ErrPending
 	}
@@ -214,6 +222,13 @@ func (a *Application) Shutdown(ctx context.Context) error {
 	}
 	if isClosed(a.done) {
 		return errors.Join(a.errors...)
+	}
+	if failure != nil && a.sink != nil && a.owners.logger != nil && a.owners.logger.current == nil && a.failureLog == nil {
+		a.failureLog = startOperation(func() stopResult {
+			// Пишет причину остановки в журнал и подтверждает возврат вызова.
+			a.sink.Logger().Error("application_error", "error", failure)
+			return stopResult{joined: true}
+		})
 	}
 	// Все независимые владельцы получают сигнал остановки до ожидания первого результата.
 	a.owners.chat.begin(chatCtx)
@@ -254,6 +269,12 @@ func (a *Application) Shutdown(ctx context.Context) error {
 	}
 	if !a.waitOwners(ctx, a.owners.store) {
 		return errors.Join(errors.Join(a.errors...), ErrPending, ctx.Err())
+	}
+	// op содержит незавершённую стартовую запись или единственную запись причины остановки.
+	for _, op := range []*operation{a.startupLog, a.failureLog} {
+		if op != nil && !op.wait(ctx) {
+			return errors.Join(errors.Join(a.errors...), ErrPending, ctx.Err())
+		}
 	}
 	if !a.waitOwners(ctx, a.owners.logger) {
 		return errors.Join(errors.Join(a.errors...), ErrPending, ctx.Err())

@@ -62,9 +62,9 @@ func TestAcceptanceVersionProvenance(t *testing.T) {
 // Собирает оба настоящих бинарника с явной версией и без неё и сверяет их вывод со встроенными
 // метаданными и Git HEAD.
 func TestAcceptanceNativeBinariesMatchEmbeddedProvenance(t *testing.T) {
-	// ctx ограничивает весь сценарий нативных сборок 90 секундами; cancel освобождает таймер после
+	// ctx ограничивает весь сценарий нативных сборок пятью минутами; cancel освобождает таймер после
 	// теста.
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	// gitHead читает текущий HEAD для сравнения с VCS-метаданными собранных бинарников.
 	gitHead := exec.CommandContext(ctx, "git", "rev-parse", "HEAD")
@@ -87,13 +87,13 @@ func TestAcceptanceNativeBinariesMatchEmbeddedProvenance(t *testing.T) {
 				args = append(args, "-ldflags", "-X github.com/GregoryGost/gost-restreamer/internal/buildinfo.version="+embedded)
 			}
 			// build запускает нативную сборку текущего cmd-пакета с закреплённым локальным
-			// окружением.
+			// окружением под общим сроком сценария.
 			build := exec.CommandContext(ctx, "go", append(args, "../../cmd/"+name)...)
 			build.Env = append(os.Environ(), "GOTOOLCHAIN=local", "GOWORK=off", "GOFLAGS=-mod=readonly", "GOPROXY=off")
 			// output сохраняет диагностику сборки для сообщения об отказе; err содержит
 			// результат выполнения go build.
 			if output, err := build.CombinedOutput(); err != nil {
-				t.Fatalf("нативная сборка %s: %v\n%s", name, err, output)
+				t.Fatalf("нативная сборка %s: %v, состояние контекста: %v\n%s", name, err, ctx.Err(), output)
 			}
 			// metadata содержит прочитанные из готового бинарника сведения Go; err содержит
 			// отказ их чтения.

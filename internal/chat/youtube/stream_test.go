@@ -1,13 +1,17 @@
 package youtube
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"slices"
@@ -23,6 +27,8 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/dynamicpb"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -414,6 +420,107 @@ func TestStreamListStopsAtRejectedMessage(t *testing.T) {
 	}
 	if len(sink.messages) != 2 || sink.messages[0].ProviderMessageID != "first" || sink.messages[1].ProviderMessageID != "accepted" {
 		t.Fatalf("Отзыв не остановил передачу пакета: %d сообщений", len(sink.messages))
+	}
+}
+
+// TestStreamListLogsEveryReceivedMessage проверяет, что журнал сохраняет отдельные
+// protobuf-сообщения с неизвестными полями, включая скрытый элемент и активный
+// опрос. Пустое подтверждение не даёт записи, а уровень INFO отключает их все.
+func TestStreamListLogsEveryReceivedMessage(t *testing.T) {
+	// level задаёт порог JSON-журнала для одного изолированного чтения.
+	for _, level := range []slog.Level{slog.LevelDebug, slog.LevelInfo} {
+		// Подтест читает локальный StreamList и сверяет журнал с исходными protobuf-элементами.
+		t.Run(level.String(), func(t *testing.T) {
+			// adapter связывает реальный gRPC-клиент с локальной фикстурой.
+			adapter := newYouTubeFixture(t, core.DefaultChatLimits())
+			// output содержит JSON-записи только текущей попытки чтения.
+			var output bytes.Buffer
+			adapter.logger = slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: level}))
+			// request задаёт ID читателя для корреляции сообщений с локальным запуском.
+			request := fixtureReadRequest("")
+			request.StreamID = "log-stream"
+			request.Key.Session.SessionID = "log-session"
+			// public содержит неизвестное поле верхнего уровня с синтетическим значением.
+			public := fixtureWireString(fixtureTextWire("public", fixtureChatID, "Привет"), 4097, "Поле вне схемы")
+			// silent и poll содержат полученные, но не публикуемые в ленту сообщения.
+			silent := fixtureDisplayEventWire("silent", 15, "Не показывать", false)
+			poll := fixtureDisplayEventWire("poll", 20, "Опрос", true)
+			useGRPCFixture(t, adapter, func(stream grpc.ServerStream, _ []byte) error {
+				// Обработчик передаёт пустое подтверждение, затем пакет с двумя элементами и опросом.
+				// err сообщает об отказе отправить подтверждение до истории.
+				if err := stream.SendMsg(fixtureBatchWire("first")); err != nil {
+					return err
+				}
+				return stream.SendMsg(fixtureWireMessage(fixtureBatchWire("next", public, silent), 1008, poll))
+			})
+			// ctx и cancel ограничивают попытку, sink принимает только публичные сообщения.
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			sink := &fixtureStreamSink{token: request.Token}
+			// err и retry подтверждают возобновление после последнего пакета и штатного для фикстуры EOF.
+			err := adapter.Read(ctx, request, sink)
+			retry, ok := errors.AsType[*core.ChatReadRetry](err)
+			if !ok || retry.ResumeToken != "next" || len(sink.messages) != 1 || sink.messages[0].ProviderMessageID != "public" {
+				t.Fatalf("Журналирование изменило доставку сообщений: %v, %v", err, sink.messages)
+			}
+			if level == slog.LevelInfo {
+				if output.Len() != 0 {
+					t.Fatal("Записи о сообщениях появились при уровне INFO")
+				}
+				return
+			}
+			// method и schemaErr дают схему декодирования сохранённого LiveChatMessage.
+			method, schemaErr := loadStreamSchema()
+			if schemaErr != nil {
+				t.Fatal(schemaErr)
+			}
+			// itemSchema описывает единичное сообщение, которое приходит в поле items пакета.
+			itemSchema := method.Output().Fields().ByNumber(1007).Message()
+			// records читает фактические строки журналирования, сохраняя поля каждой записи.
+			records := json.NewDecoder(&output)
+			// index соответствует позиции записи, wire содержит отправленный сервером эталон protobuf.
+			for index, wire := range [][]byte{public, silent, poll} {
+				// record принимает поля корреляции и обратимое представление сообщения из журнала.
+				var record struct {
+					// Event содержит имя входной записи, Level — фактический уровень.
+					Event string `json:"msg"`
+					Level string `json:"level"`
+					// Provider указывает платформу, StreamID и SessionID идентифицируют чтение.
+					Provider  core.ChatProvider `json:"provider"`
+					StreamID  core.ID           `json:"stream_id"`
+					SessionID core.ID           `json:"session_id"`
+					// ChannelID задаёт читаемый чат, MessageID содержит ID площадки.
+					ChannelID string `json:"channel_id"`
+					MessageID string `json:"provider_message_id"`
+					// Payload принимает двоичное представление исходного LiveChatMessage.
+					Payload struct {
+						// Encoding обозначает base64, Bytes после разбора содержит исходный protobuf.
+						Encoding string `json:"encoding"`
+						Bytes    []byte `json:"bytes"`
+					} `json:"payload"`
+				}
+				// decodeErr означает, что ожидаемая запись не поступила либо не читается.
+				if decodeErr := records.Decode(&record); decodeErr != nil {
+					t.Fatal(decodeErr)
+				}
+				if record.Event != "chat_message_received" || record.Level != "DEBUG" || record.Provider != core.ChatYouTube ||
+					record.StreamID != request.StreamID || record.SessionID != request.Key.Session.SessionID || record.ChannelID != fixtureChatID ||
+					record.MessageID != []string{"public", "silent", "poll"}[index] || record.Payload.Encoding != "base64" {
+					t.Fatalf("Запись %d потеряла поля корреляции или формат полезной нагрузки: %+v", index, record)
+				}
+				// received и expected позволяют сравнить все поля protobuf независимо от порядка их кодирования.
+				received, expected := dynamicpb.NewMessage(itemSchema), dynamicpb.NewMessage(itemSchema)
+				if proto.Unmarshal(record.Payload.Bytes, received) != nil || proto.Unmarshal(wire, expected) != nil || !proto.Equal(received, expected) {
+					t.Fatalf("Запись %d не сохранила содержимое исходного protobuf", index)
+				}
+			}
+			// extra позволяет обнаружить записи о служебном пустом пакете.
+			var extra map[string]any
+			// decodeErr равен EOF после трёх ожидаемых записей.
+			if decodeErr := records.Decode(&extra); !errors.Is(decodeErr, io.EOF) {
+				t.Fatalf("Лишняя запись журнала: %v, %v", extra, decodeErr)
+			}
+		})
 	}
 }
 

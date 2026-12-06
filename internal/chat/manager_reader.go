@@ -397,11 +397,12 @@ func (r *managedReader) credentials(ctx context.Context) (core.ChatCredentials, 
 	return r.manager.credentials.Credentials(ctx, r.key.channel.AccountID)
 }
 
-// readRequest даёт адаптеру доступ только к аккаунту и ресурсам текущей попытки чтения.
+// readRequest привязывает адаптер к потоку, аккаунту и ресурсам текущей попытки чтения.
 func (r *managedReader) readRequest(ctx context.Context, attempt *readerAttempt, credentials core.ChatCredentials, resume string) core.ChatReadRequest {
-	// request передаёт исходную квитанцию и добавляет обработку раннего HTTP 401 только для VK Видео Live.
+	// request передаёт ID потока точной сессии, исходную квитанцию и допуск к сетевым операциям.
 	request := core.ChatReadRequest{
-		Token: attempt.token, Key: r.key.channel, Credentials: credentials, ResumeToken: resume,
+		Token: attempt.token, Key: r.key.channel, StreamID: r.key.session.streamID,
+		Credentials: credentials, ResumeToken: resume,
 		// Функция получает актуальный набор от того же владельца и прекращается вместе с этой попыткой.
 		RefreshCredentials: func(check context.Context) (core.ChatCredentials, error) {
 			if check == nil {

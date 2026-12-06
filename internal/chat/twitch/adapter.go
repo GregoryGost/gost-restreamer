@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -35,6 +36,8 @@ const (
 type Adapter struct {
 	// limits задаёт верхние границы времени и размера ответа для сетевых операций.
 	limits core.ChatLimits
+	// logger принимает местную диагностику полученных сообщений, если он задан.
+	logger *slog.Logger
 	// httpClient выполняет конечные запросы и начальное HTTP-рукопожатие WebSocket.
 	httpClient *http.Client
 	// oauthBase адресует единственный сервис выдачи и проверки токенов.
@@ -49,12 +52,17 @@ type Adapter struct {
 	validationInterval time.Duration
 }
 
-// New проверяет limits и создаёт адаптер с фиксированными адресами Twitch.
-// Создание не открывает соединений. Клиент ограничивает заголовки и завершает
+// New проверяет limits и создаёт адаптер с фиксированными адресами Twitch и необязательным
+// журналом сообщений, переданным в loggers. Клиент ограничивает заголовки и завершает
 // конечные запросы без перенаправлений или повторного использования соединения.
-func New(limits core.ChatLimits) (*Adapter, error) {
-	if limits.Validate() != nil || limits.UpstreamHTTPBytes >= math.MaxInt64 {
+func New(limits core.ChatLimits, loggers ...*slog.Logger) (*Adapter, error) {
+	if limits.Validate() != nil || limits.UpstreamHTTPBytes >= math.MaxInt64 || len(loggers) > 1 {
 		return nil, core.ErrInvalid
+	}
+	// logger остаётся пустым, когда вызывающий не настроил диагностику сообщений.
+	var logger *slog.Logger
+	if len(loggers) == 1 {
+		logger = loggers[0]
 	}
 	// dialer ограничивает установление нового TCP-соединения.
 	dialer := net.Dialer{Timeout: limits.ConnectTimeout}
@@ -78,7 +86,7 @@ func New(limits core.ChatLimits) (*Adapter, error) {
 		CheckRedirect: refuseRedirect,
 	}
 	return &Adapter{
-		limits: limits, httpClient: client, oauthBase: twitchOAuthBase, helixBase: twitchHelixBase,
+		limits: limits, logger: logger, httpClient: client, oauthBase: twitchOAuthBase, helixBase: twitchHelixBase,
 		socketURL: twitchSocketURL, now: time.Now, validationInterval: twitchValidationInterval,
 	}, nil
 }

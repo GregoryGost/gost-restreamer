@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -9,12 +10,15 @@ import (
 	"github.com/GregoryGost/gost-restreamer/internal/processowner"
 )
 
-// main запускает протокол gost-process-helper или вывод версии; при ошибке пишет её в stderr и
-// завершает процесс с кодом 1.
+// main запускает протокол gost-process-helper или вывод версии. Штатный отказ до запуска цели
+// передаёт специальным кодом, остальные ошибки пишет в stderr и возвращает код 1.
 func main() {
 	// err содержит отказ вывода версии или выполнения протокола helper, определяющий ненулевой код
 	// процесса.
 	if err := run(os.Args[1:], os.Stdout); err != nil {
+		if errors.Is(err, processowner.ErrHelperCanceledBeforeStart) {
+			os.Exit(processowner.HelperCanceledBeforeStartExitCode)
+		}
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

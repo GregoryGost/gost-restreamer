@@ -185,10 +185,6 @@ gpu:
     stale_after: 6s
     shutdown_timeout: 30s
 logging:
-    max_records: 1024
-    max_bytes: 8388608
-    max_record_bytes: 1048576
-    shutdown_timeout: 30s
     level: INFO
 api:
     json_bytes: 1048576

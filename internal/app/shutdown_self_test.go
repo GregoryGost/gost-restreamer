@@ -3,9 +3,213 @@ package app
 import (
 	"context"
 	"errors"
+	"io"
+	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/GregoryGost/gost-restreamer/internal/config"
+	"github.com/GregoryGost/gost-restreamer/internal/monitoring/logging"
 )
+
+// blockedLifecycleLog задерживает первую запись выбранного события и сохраняет все полные строки.
+type blockedLifecycleLog struct {
+	// output хранит строки, которые удалось передать получателю.
+	output acceptanceLog
+	// event задаёт имя события, удерживаемого до разрешения теста.
+	event string
+	// entered закрывается при входе в первую запись выбранного события.
+	entered chan struct{}
+	// release разрешает завершить заблокированную запись.
+	release chan struct{}
+	// first удерживает только первую запись события, чтобы тест мог заметить повтор.
+	first sync.Once
+}
+
+// Write задерживает первую подходящую строку p, а после освобождения записывает её целиком.
+func (w *blockedLifecycleLog) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), `"msg":"`+w.event+`"`) {
+		w.first.Do(func() {
+			// Сообщает тесту о начале физической записи и ждёт разрешения завершить её.
+			close(w.entered)
+			<-w.release
+		})
+	}
+	return w.output.Write(p)
+}
+
+// TestShutdownStopsOwnersWhileFailureLogIsBlocked проверяет независимую остановку пользователей,
+// сохранение журнала до конца записи и отсутствие повторной записи при поздней остановке.
+func TestShutdownStopsOwnersWhileFailureLogIsBlocked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// В виртуальном времени проверяет истечение первого срока без освобождения получателя.
+
+		// output удерживает ERROR причины остановки до проверки результата первой попытки.
+		output := &blockedLifecycleLog{event: "application_error", entered: make(chan struct{}), release: make(chan struct{})}
+		// unblock разрешает запись и защищает освобождение при досрочном выходе теста.
+		unblock := sync.OnceFunc(func() {
+			// Освобождает заблокированный вывод при первом вызове unblock.
+			close(output.release)
+		})
+		defer unblock()
+		// sink пишет диагностику в управляемый stderr, а err сообщает об отказе его создания.
+		sink, err := logging.New(logging.Config{}, io.Discard, output)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// a моделирует приложение с независимым владельцем API и реальным журналом.
+		a := &Application{sink: sink, gate: make(chan struct{}, 1), done: make(chan struct{})}
+		a.gate <- struct{}{}
+		// apiStopped закрывается при получении запроса остановки API.
+		apiStopped := make(chan struct{})
+		a.owners.api = sharedOwner("api", func(context.Context) error {
+			// Фиксирует независимый запрос остановки, пока получатель журнала удерживает запись.
+			close(apiStopped)
+			return nil
+		})
+		a.owners.logger = newStopOwner("logger", sink.Close)
+		// failure идентифицирует исходную ошибку, которую требуется записать один раз.
+		failure := errors.New("контролируемый отказ обслуживания")
+		// ctx ограничивает первую попытку виртуальной секундой, cancel освобождает её таймер.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		// result позволяет проверить возврат первой попытки, пока запись ещё задержана.
+		result := make(chan error, 1)
+		go func() {
+			// Начинает остановку с причиной и возвращает итог независимо от проверок теста.
+			result <- a.ShutdownWithError(ctx, failure)
+		}()
+		select {
+		case <-output.entered:
+		case <-ctx.Done():
+			t.Fatal("первая запись причины остановки не началась")
+		}
+		select {
+		// err содержит итог остановки до разблокирования записи.
+		case err := <-result:
+			if !errors.Is(err, ErrPending) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("зависшая запись не удержала журнал: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("остановка ждала синхронный вывод дольше своего срока")
+		}
+		if !isClosed(apiStopped) || isClosed(sink.Done()) || isClosed(a.Done()) {
+			t.Fatal("зависшая запись нарушила запрос остановки API или освобождение журнала")
+		}
+		unblock()
+		// retry задаёт новый срок для присоединения записи, stop освобождает таймер.
+		retry, stop := context.WithTimeout(t.Context(), time.Second)
+		defer stop()
+		if err = a.ShutdownWithError(retry, failure); err != nil || !isClosed(sink.Done()) || !isClosed(a.Done()) {
+			t.Fatalf("поздняя остановка не присоединила запись: %v", err)
+		}
+		if strings.Count(output.output.text(), failure.Error()) != 1 {
+			t.Fatal("причина остановки потеряна или записана повторно")
+		}
+	})
+}
+
+// TestStartupLogStallPreservesCleanup проверяет возврат частичного приложения при отмене во время
+// обязательного WARN или отчёта о запущенных слушателях и позднее присоединение записи.
+func TestStartupLogStallPreservesCleanup(t *testing.T) {
+	// helper содержит временный бинарник, необходимый для полной сборки приложения.
+	helper := acceptanceHelper(t)
+	// event задаёт запись, заблокированную до привязки слушателей или после запуска Serve.
+	for _, event := range []string{"config_file_priority", "application_started"} {
+		t.Run(event, func(t *testing.T) {
+			// Отменяет запуск на выбранной записи и получает частичного владельца для повторной остановки.
+
+			// c задаёт изолированное приложение и конечный срок ожидания частичной очистки.
+			c := acceptanceConfig(t, helper)
+			c.Lifecycle.ShutdownTimeout = time.Second
+			// output задерживает только выбранную стартовую запись на stdout.
+			output := &blockedLifecycleLog{event: event, entered: make(chan struct{}), release: make(chan struct{})}
+			// unblock безопасно освобождает запись при проверке и последующей очистке.
+			unblock := sync.OnceFunc(func() {
+				// Снимает блокировку тестового stdout до остановки частичного приложения.
+				close(output.release)
+			})
+			// stderr хранит причину отказа запуска в отдельном потоке.
+			stderr := &acceptanceLog{}
+			// d оставляет настоящие локальные слушатели и передаёт обоим потокам тестовые получатели.
+			d := acceptanceDependencies(stderr)
+			d.logger = func(c logging.Config) (*logging.Sink, error) {
+				// Направляет выбранный WARN или INFO и причину остановки в раздельные получатели.
+				return logging.New(c, output, stderr)
+			}
+			if event == "config_file_priority" {
+				d.warning = &config.Warning{YAMLPath: "config.yaml", YMLPath: "config.yml", Selected: "config.yaml"}
+			}
+			// ctx отменяет запуск после входа в выбранную запись; cancel повторно вызывается при очистке.
+			ctx, cancel := context.WithCancel(t.Context())
+			// startupResult передаёт тесту частичного владельца и ошибку завершившегося запуска.
+			type startupResult struct {
+				// app остаётся владельцем незавершённых операций вывода.
+				app *Application
+				// err содержит ошибку запуска и результат частичной очистки.
+				err error
+			}
+			// result переносит один результат запуска из управляющей горутины в тест.
+			result := make(chan *startupResult, 1)
+			// current сохраняет полученного владельца для проверки и очистки.
+			var current *startupResult
+			t.Cleanup(func() {
+				// Освобождает вывод, получает частичного владельца при раннем отказе теста и останавливает его.
+				cancel()
+				unblock()
+				if current == nil {
+					select {
+					case current = <-result:
+					case <-time.After(5 * time.Second):
+						t.Error("горутина запуска не завершилась после очистки")
+					}
+				}
+				if current != nil && current.app != nil {
+					acceptanceStop(t, current.app)
+				}
+			})
+			go func() {
+				// Сохраняет результат запуска, чтобы тест мог отменить его во время вывода.
+				// a содержит владельца приобретённых ресурсов; err содержит исход запуска и очистки.
+				a, err := start(ctx, c, d)
+				result <- &startupResult{app: a, err: err}
+			}()
+			select {
+			case <-output.entered:
+			case current = <-result:
+				t.Fatalf("запуск завершился до выбранной записи: %v", current.err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("запуск не дошёл до выбранной записи")
+			}
+			cancel()
+			select {
+			case current = <-result:
+			case <-time.After(5 * time.Second):
+				t.Fatal("отмена не вернула частичного владельца при зависшем stdout")
+			}
+			if current.app == nil || !errors.Is(current.err, context.Canceled) || !errors.Is(current.err, ErrPending) {
+				t.Fatalf("запуск потерял причину отмены или незавершённого владельца: %v", current.err)
+			}
+			if isClosed(current.app.sink.Done()) || isClosed(current.app.Done()) {
+				t.Fatal("журнал закрыт до завершения стартовой записи")
+			}
+			if event == "config_file_priority" {
+				if current.app.HTTPAddress() != "" || current.app.IngestAddress() != "" {
+					t.Fatal("слушатели привязаны до завершения обязательного предупреждения")
+				}
+			} else if !isClosed(current.app.httpServe.done) || !isClosed(current.app.ingestServe.done) {
+				t.Fatal("отмена запуска не остановила переданные транспортам слушатели")
+			}
+			unblock()
+			acceptanceStop(t, current.app)
+			if strings.Count(output.output.text(), event) != 1 || strings.Count(stderr.text(), "application_error") != 1 {
+				t.Fatal("стартовая запись или причина очистки потеряна либо повторена")
+			}
+		})
+	}
+}
 
 // Проверяет собственный срок остановки чатов, одновременную остановку API и удержание Store.
 func TestShutdownUsesChatDeadlineAndKeepsStoreUntilChatJoins(t *testing.T) {
