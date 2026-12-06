@@ -719,7 +719,11 @@ func (g *Group) observeStatus(ctx context.Context, status Status) {
 		if status.Err != nil {
 			failure = status.Err.Error()
 			if g.config.Logger != nil {
-				g.config.Logger.Error("group_state", "component", "group", "operation", "switch", "session_id", g.parent.SessionID, "group_id", g.id, "group_instance_id", g.observer.Token(), "source_revision", status.StateRevision, "error", status.Err)
+				if switchShutdownDetail(status.Err, ctx.Err() == context.Canceled) {
+					g.config.Logger.Debug("group_state", "component", "group", "operation", "switch", "session_id", g.parent.SessionID, "group_id", g.id, "group_instance_id", g.observer.Token(), "source_revision", status.StateRevision, "error", status.Err)
+				} else {
+					g.config.Logger.Error("group_state", "component", "group", "operation", "switch", "session_id", g.parent.SessionID, "group_id", g.id, "group_instance_id", g.observer.Token(), "source_revision", status.StateRevision, "error", status.Err)
+				}
 			}
 		}
 	}
@@ -760,7 +764,12 @@ func (g *Group) consumeLive(ctx context.Context) {
 			return
 		}
 		if g.config.Switcher.Profile.Mode == core.ModeCopy {
-			for ctx.Err() == nil {
+			for {
+				// stopErr содержит отмену между пакетами, когда подписка ещё не вернула ошибку.
+				if stopErr := ctx.Err(); stopErr != nil {
+					err = sourceFailure(ErrFeedEnded, stopErr == context.Canceled)
+					break
+				}
 				// d содержит очередную выдачу LIVE; e сохраняет ошибки чтения, проверки
 				// AAC и передачи переключателю.
 				d, e := sub.Next(ctx)
@@ -786,7 +795,7 @@ func (g *Group) consumeLive(ctx context.Context) {
 			err = g.transcode(ctx, sub, attempt)
 		}
 		_ = sub.Close()
-		_ = g.switcher.Fail(Live, attempt, err, time.Now())
+		_ = g.switcher.Fail(Live, attempt, g.ownerSourceFailure(err), time.Now())
 		if !delay(ctx, g.config.ResubscribeBackoff) {
 			return
 		}
@@ -866,7 +875,7 @@ func (g *Group) play(ctx context.Context) {
 		// ao содержит наблюдателя текущей доменной fallback-попытки.
 		ao, err := observer.BeginAttempt(ctx, current)
 		if err != nil {
-			return ffmpeg.Command{}, err
+			return ffmpeg.Command{ExpectedStop: err == core.ErrStale && !observer.Valid() && !g.owner.Valid()}, err
 		}
 		_ = ao.Observe(ctx, core.FFmpegObservation{State: core.ObservationStarting})
 		binding.Store(bindFFmpegAttempt(a.ID, current, ao, logger))
@@ -915,7 +924,7 @@ func (g *Group) play(ctx context.Context) {
 	g.mu.Lock()
 	g.fallbackEnded, g.fallbackError = true, result.Err
 	g.mu.Unlock()
-	g.fail(Fallback, result.Err)
+	g.reportFeedFailure(Fallback, sourceFailure(result.Err, result.ExpectedStop))
 	g.addCleanup(result.CleanupErr)
 }
 
@@ -952,6 +961,12 @@ func (g *Group) fail(feed Feed, err error) {
 		g.fallbackEnded, g.fallbackError = true, err
 		g.mu.Unlock()
 	}
+	g.reportFeedFailure(feed, g.ownerSourceFailure(err))
+}
+
+// reportFeedFailure отзывает текущую попытку feed группы g с указанной причиной err.
+// При отказе до первой попытки назначает ей начальный номер.
+func (g *Group) reportFeedFailure(feed Feed, err error) {
 	// attempt содержит текущий номер отказавшего источника, назначаемый при необходимости впервые.
 	attempt := g.attempts[index(feed)].Load()
 	if attempt == 0 {
@@ -1004,16 +1019,26 @@ func (g *Group) readOutputOwned(ctx context.Context, c net.Conn, feed Feed, atte
 	if binding != nil {
 		observation = binding.observer
 	}
+	// stopped отмечает возврат из-за штатной отмены, закрытия переключателя или отзыва владельца.
+	stopped := false
 	defer func() {
-		// Сообщает Switcher о завершении данной входной попытки с итоговой ошибкой, игнорируя результат Fail.
-		_ = g.switcher.Fail(feed, attempt, result, time.Now())
-	}()
-	defer func() {
-		// Записывает ошибку разбора выхода через журнал точной попытки, если привязка и журнал доступны.
-
-		if binding != nil && binding.logger != nil && result != nil {
-			binding.logger.Error("ffmpeg_output", "operation", "read_output", "error", result)
+		// Сообщает итог Supervisor, журналу и Switcher, сохраняя известную причину остановки.
+		if stopped {
+			ffmpeg.MarkHandlerStopped(ctx)
 		}
+		// expected отмечает отклонённую после остановки выдачу либо обычное закрытие UDS.
+		expected := stopped || ctx.Err() != nil && ffmpeg.IsShutdownDetail(result)
+		if binding != nil && binding.logger != nil && result != nil {
+			if expected {
+				binding.logger.Debug("ffmpeg_output", "operation", "read_output", "error", result)
+			} else {
+				binding.logger.Error("ffmpeg_output", "operation", "read_output", "error", result)
+			}
+		}
+		// revokedClose подтверждает локальное закрытие UDS при уже отозванном допуске, даже
+		// если Supervisor успел отменить читателя раньше контекста группы.
+		revokedClose := expected && errors.Is(result, net.ErrClosed) && g.owner != nil && !g.owner.Valid()
+		_ = g.switcher.Fail(feed, attempt, sourceFailure(result, stopped || revokedClose), time.Now())
 	}()
 	// seen отмечает получение проверенных пакетов видео и аудио в текущем выходном соединении.
 	seen := [2]bool{}
@@ -1119,6 +1144,7 @@ func (g *Group) readOutputOwned(ctx context.Context, c net.Conn, feed Feed, atte
 			track = ffmpeg.Audio
 		}
 		if !progress(track, p.Info().DTS) {
+			stopped = ffmpeg.ProgressCanceled(ctx)
 			return ErrFeed
 		}
 		seen[int(track)-1] = true
@@ -1128,6 +1154,10 @@ func (g *Group) readOutputOwned(ctx context.Context, c net.Conn, feed Feed, atte
 		}
 		err = g.push(ctx, feed, attempt, p, init.Video, init.Audio)
 		if err != nil && !errors.Is(err, ErrUnavailable) && !errors.Is(err, ErrFeed) {
+			// Отзыв допуска отклоняет выдачу в g.owner.Do. Остановка группы отменяет ctx
+			// и может закрыть Switcher до передачи уже проверенного пакета.
+			stopped = err == core.ErrStale && !g.owner.Valid() ||
+				err == media.ErrRouterClosed && errors.Is(ctx.Err(), context.Canceled)
 			return err
 		}
 	}
@@ -1221,7 +1251,7 @@ func (g *Group) transcode(ctx context.Context, sub *media.Subscription, attempt 
 		// ao содержит наблюдателя текущей LIVE-попытки; err сообщает об отказе его открытия.
 		ao, err := observer.BeginAttempt(ctx, attempt)
 		if err != nil {
-			return ffmpeg.Command{}, err
+			return ffmpeg.Command{ExpectedStop: err == core.ErrStale && !observer.Valid() && !g.owner.Valid()}, err
 		}
 		_ = ao.Observe(ctx, core.FFmpegObservation{State: core.ObservationStarting})
 		binding.Store(bindFFmpegAttempt(a.ID, attempt, ao, logger))
@@ -1289,7 +1319,7 @@ func (g *Group) transcode(ctx context.Context, sub *media.Subscription, attempt 
 	// result содержит исход и ошибки очистки единственной попытки LIVE-перекодирования.
 	result, err := supervisor.Wait(context.Background())
 	g.addCleanup(result.CleanupErr)
-	return errors.Join(err, result.Err)
+	return sourceFailure(errors.Join(err, result.Err), err == nil && result.ExpectedStop)
 }
 
 // Вычисляет точный положительный сдвиг отрицательного начального DTS на общей шкале дорожек;

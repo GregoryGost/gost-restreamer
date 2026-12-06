@@ -480,6 +480,55 @@ func TestSupervisorRevokedOwnerCancelsBuilder(t *testing.T) {
 	}
 }
 
+// TestSupervisorRespectsCommandStopEvidence проверяет итог построения с известной причиной
+// остановки, самостоятельный отказ и совпадение штатного отзыва с тайм-аутом запуска.
+func TestSupervisorRespectsCommandStopEvidence(t *testing.T) {
+	// failure содержит ошибку построения, которую должен вернуть Supervisor в каждом сценарии.
+	failure := errors.New("синтетический отказ построения команды")
+	// cases перечисляет комбинации причины построения и независимого срока запуска.
+	cases := []struct {
+		// marked передаёт свидетельство отзыва из построителя.
+		marked bool
+		// timeout задерживает возврат до независимого тайм-аута Supervisor.
+		timeout bool
+		// expected задаёт итоговый признак штатной остановки в журнале.
+		expected bool
+	}{
+		{marked: false, expected: false},
+		{marked: true, expected: true},
+		{marked: true, timeout: true, expected: false},
+	}
+	// tc задаёт очередной проверяемый порядок.
+	for _, tc := range cases {
+		// config задаёт короткий срок запуска для сценария с отдельным тайм-аутом.
+		config := supervisorConfig(t)
+		if tc.timeout {
+			config.StartupTimeout = 30 * time.Millisecond
+		}
+		// s проверяет один отказ построения. w предоставляет конфигурацию без запуска процесса.
+		s := newTestSupervisor(t, config)
+		w := childWorker("exit")
+		w.Command = func(ctx context.Context, _ Attempt) (Command, error) {
+			// При включённом сценарии дожидается настоящей отмены по тайм-ауту ctx и возвращает
+			// прежнюю ошибку с отметкой отзыва.
+			if tc.timeout {
+				<-ctx.Done()
+			}
+			return Command{ExpectedStop: tc.marked}, failure
+		}
+		// err сообщает об отказе регистрации попытки.
+		if err := s.Start(context.Background(), w); err != nil {
+			t.Fatal(err)
+		}
+		// result содержит диагностический исход и освобождение незапущенной попытки.
+		result := waitResult(t, s)
+		if !result.Clean || result.Attempts != 1 || result.ExpectedStop != tc.expected ||
+			!errors.Is(result.Err, failure) || errors.Is(result.Err, ErrStartupTimeout) != tc.timeout {
+			t.Fatalf("исход построения для сценария %+v: %+v", tc, result)
+		}
+	}
+}
+
 // Проверяет завершение дочернего процесса при большом непрочитанном выводе с учётом потерь
 // ограниченной очереди.
 func TestSupervisorBlockedDiagnosticConsumerDoesNotBlockChild(t *testing.T) {

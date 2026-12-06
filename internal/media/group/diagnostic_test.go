@@ -76,7 +76,7 @@ func TestFFmpegDiagnosticsKeepWorkerIdentityAcrossQueuedAttempts(t *testing.T) {
 			// output накапливает JSON-записи полного диагностического журнала.
 			var output bytes.Buffer
 			// sink сохраняет полный структурированный журнал обоих потоков в контрольный буфер.
-			sink, err := logging.New(logging.Config{Level: slog.LevelInfo}, &output, &output)
+			sink, err := logging.New(logging.Config{Level: slog.LevelDebug}, &output, &output)
 			if err != nil {
 				t.Fatal(err)
 			}

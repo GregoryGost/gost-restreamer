@@ -61,6 +61,10 @@ type sessionNode struct {
 	excluded map[core.ID]uint64
 	// cleanupMu исключает одновременную физическую очистку ресурсов узла.
 	cleanupMu sync.Mutex
+	// cleanupClean подтверждает очистку без ошибок, включая ошибки уже завершившихся групп.
+	cleanupClean bool
+	// stoppedLog допускает одну итоговую запись о штатной остановке данного исполнения.
+	stoppedLog sync.Once
 	// setupTicket сохраняет незавершённую регистрацию Router и Registry для повтора финальной
 	// записи.
 	setupTicket *processowner.Ticket
@@ -72,6 +76,8 @@ type sessionNode struct {
 	// retirementFailure сохраняет исходную причину отказа запуска до отдельного долговечного
 	// завершения.
 	retirementFailure error
+	// compensated отмечает остановку, принятую компенсацией после потери исполнения.
+	compensated bool
 }
 
 // membership удерживает ссылку конкретного поколения выхода на общую группу и учитывает её позднее
@@ -680,16 +686,33 @@ func (n *sessionNode) cleanup() {
 	// ctx ограничивает отдельную очистку Session сроком ShutdownTimeout; stop освобождает таймер.
 	ctx, stop := context.WithTimeout(context.Background(), n.manager.config.ShutdownTimeout)
 	defer stop()
-	n.manager.log(n.cleanupWithContext(ctx), "parent_cleanup")
+	// err содержит общий результат первой очистки. Владелец повторной очистки пишет свой итог.
+	if err := n.cleanupWithContext(ctx); err != nil {
+		n.logCleanupError(ctx, "parent_cleanup", err)
+	}
 	n.manager.signal()
 }
 
 // cleanupWithContext последовательно ждёт выходы, закрывает членства и общие ресурсы, завершает
-// зарегистрированные операции и проверяет область процессов. Узел удаляется из Manager лишь после
-// завершения пользователей, закрытия области и долговечного завершения исполнения.
-func (n *sessionNode) cleanupWithContext(ctx context.Context) error {
+// зарегистрированные операции и проверяет область процессов. ctx ограничивает ожидание и сверку.
+// Узел удаляется из Manager после завершения пользователей, закрытия области и долговечного
+// завершения исполнения. result возвращает общий исход, включая ошибку реестра, если группы ещё
+// работают. Журнал получает результат после освобождения блокировки очистки.
+func (n *sessionNode) cleanupWithContext(ctx context.Context) (result error) {
+	// registryErr сохраняет ошибку закрытия групп даже после их физического завершения.
+	var registryErr error
 	n.cleanupMu.Lock()
-	defer n.cleanupMu.Unlock()
+	defer func() {
+		// Освобождает блокировку до синхронного вывода. Записывает отдельную ошибку реестра
+		// либо проверяет условия итоговой записи о штатной остановке.
+		n.cleanupMu.Unlock()
+		if registryErr != nil && !errors.Is(result, registryErr) {
+			n.logCleanupError(ctx, "registry_cleanup", registryErr)
+		}
+		if result == nil && registryErr == nil {
+			n.logStopped(ctx)
+		}
+	}()
 	n.stop()
 	n.mu.Lock()
 	// members сохраняет текущие членства для последовательного закрытия вне блокировки узла.
@@ -724,8 +747,6 @@ func (n *sessionNode) cleanupWithContext(ctx context.Context) error {
 			}
 		}
 	}
-	// result объединяет ошибки закрытия членств, общих ресурсов и доказательства процессов.
-	var result error
 	// member содержит очередное членство для освобождения группы и завершения операции Scope.
 	for _, member := range members {
 		result = errors.Join(result, member.close(ctx))
@@ -733,14 +754,11 @@ func (n *sessionNode) cleanupWithContext(ctx context.Context) error {
 	// usersJoined отмечает завершение пользователей, требуемое до удаления узла из RAM.
 	usersJoined := result == nil
 	if n.registry != nil {
-		// err содержит результат закрытия реестра групп; фактическое присоединение проверяется
-		// отдельно через Registry.Joined.
-		if err := n.registry.Close(ctx); err != nil {
-			n.manager.log(err, "registry_cleanup")
-			if !n.registry.Joined() {
-				result = errors.Join(result, err)
-				usersJoined = false
-			}
+		// Завершение групп разрешает продолжить освобождение ресурсов даже при сохранённой ошибке.
+		registryErr = n.registry.Close(ctx)
+		if registryErr != nil && !n.registry.Joined() {
+			result = errors.Join(result, registryErr)
+			usersJoined = false
 		}
 	}
 	if n.router != nil {
@@ -788,9 +806,7 @@ func (n *sessionNode) cleanupWithContext(ctx context.Context) error {
 	}
 	n.mu.Lock()
 	n.joined = result == nil
-	n.mu.Unlock()
-	// Каталог области исполнения сохраняет доказательства и удержания после освобождения завершённых объектов в памяти.
-	n.mu.Lock()
+	n.cleanupClean = n.joined && registryErr == nil
 	// retirementPending сохраняет необходимость долговечного завершения, препятствующую удалению
 	// узла из Manager.
 	retirementPending := n.retirementNeeded
@@ -860,21 +876,23 @@ func (n *sessionNode) retireExecution(ctx context.Context) error {
 			}
 		}
 	}
-	// err содержит результат точной компенсации исполнения Session без изменения прежнего успеха
-	// запуска.
-	_, _, err := n.manager.config.Core.CompensateSessionExecution(ctx, f, "manager:execution-stop:"+string(c.ID))
+	// compensated показывает, приняла ли точная компенсация команду завершения. err сохраняет
+	// результат записи без изменения прежней квитанции запуска.
+	_, compensated, err := n.manager.config.Core.CompensateSessionExecution(ctx, f, "manager:execution-stop:"+string(c.ID))
 	if err != nil {
 		return err
 	}
-	n.finishRetirement()
+	n.finishRetirement(ctx, compensated)
 	n.manager.signal()
 	return nil
 }
 
-// finishRetirement снимает признак ожидаемого долговечного завершения и удаляет уже очищенный узел
-// только при совпадении его адреса в Manager.
-func (n *sessionNode) finishRetirement() {
+// finishRetirement запоминает, приняла ли компенсация остановку, и завершает её учёт.
+// Если физическая очистка уже завершилась, удаляет совпадающий узел из Manager и проверяет,
+// можно ли записать итог штатной остановки. ctx ограничивает чтение состояния для журнала.
+func (n *sessionNode) finishRetirement(ctx context.Context, compensated bool) {
 	n.mu.Lock()
+	n.compensated = n.compensated || compensated
 	n.retirementNeeded = false
 	// joined сохраняет признак уже выполненной очистки после снятия необходимости компенсации.
 	joined := n.joined
@@ -885,6 +903,7 @@ func (n *sessionNode) finishRetirement() {
 			delete(n.manager.sessions, n.id)
 		}
 		n.manager.mu.Unlock()
+		n.logStopped(ctx)
 	}
 }
 

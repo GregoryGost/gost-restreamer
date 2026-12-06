@@ -10,8 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
+	"github.com/GregoryGost/gost-restreamer/internal/core"
 	"github.com/GregoryGost/gost-restreamer/internal/processowner"
 )
 
@@ -183,6 +186,7 @@ func (s *Supervisor) run(ctx context.Context, w Worker) {
 		// err содержит причину отмены контекста логического работника перед следующей попыткой.
 		if err := ctx.Err(); err != nil {
 			result.Err = err
+			result.ExpectedStop = err == context.Canceled
 			break
 		}
 		// err содержит результат проверки допуска владельца и запрета повторов перед попыткой.
@@ -198,15 +202,19 @@ func (s *Supervisor) run(ctx context.Context, w Worker) {
 		})
 		if err != nil {
 			result.Err = err
+			result.ExpectedStop = err == context.Canceled || err == ErrStopped ||
+				err == core.ErrStale && !w.Owner.Valid()
 			break
 		}
 		result.Attempts++
 		// attemptErr содержит исход выполнения физической попытки; cleanupErr содержит отдельный
-		// результат её очистки.
-		attemptErr, cleanupErr := s.runAttempt(ctx, w, result.Attempts)
+		// результат её очистки. diagnosticErr сохраняет ошибки UDS, исключённые правилами повторов;
+		// expectedStop отмечает наблюдаемую штатную остановку отдельно от признака Stopped.
+		attemptErr, cleanupErr, diagnosticErr, expectedStop := s.runAttempt(ctx, w, result.Attempts)
 		result.Err, result.CleanupErr = attemptErr, errors.Join(result.CleanupErr, cleanupErr)
+		result.ExpectedStop = expectedStop && result.CleanupErr == nil && diagnosticErr == nil
 		if w.OnAttemptResult != nil {
-			w.OnAttemptResult(AttemptResult{ID: result.Attempts, Err: attemptErr, CleanupErr: cleanupErr, Stopped: ctx.Err() != nil || !w.Owner.Valid()})
+			w.OnAttemptResult(AttemptResult{ID: result.Attempts, Err: attemptErr, CleanupErr: cleanupErr, DiagnosticErr: diagnosticErr, Stopped: ctx.Err() != nil || !w.Owner.Valid(), ExpectedStop: expectedStop})
 		}
 		if cleanupErr != nil || attemptErr == nil || ctx.Err() != nil || !w.Owner.Valid() || result.Attempts > uint64(s.config.MaxRestarts) {
 			break
@@ -217,6 +225,7 @@ func (s *Supervisor) run(ctx context.Context, w Worker) {
 		case <-ctx.Done():
 			timer.Stop()
 			result.Err = ctx.Err()
+			result.ExpectedStop = result.Err == context.Canceled
 		case <-timer.C:
 			continue
 		}
@@ -243,7 +252,50 @@ type handlerResult struct {
 	output bool
 	// err содержит ошибку приёма, выполнения или закрытия соединения данного направления.
 	err error
+	// shutdownDetail отмечает чистое последствие остановки, включая отмеченный обработчиком исход.
+	shutdownDetail bool
+	// expectedStop отмечает штатную причину возврата, известную при завершении обработчика.
+	expectedStop bool
 }
+
+// handlerShutdownKey хранит метаданные остановки в контексте одного UDS-обработчика.
+type handlerShutdownKey struct{}
+
+// handlerShutdown связывает причину отказа передачи прогресса с исходом конкретного обработчика.
+type handlerShutdown struct {
+	// progressCanceled отмечает отклонение отчёта из-за штатной отмены работника.
+	progressCanceled atomic.Bool
+	// expected отмечает подтверждённую обработчиком причину его итогового возврата.
+	expected atomic.Bool
+}
+
+// ProgressCanceled сообщает, что отчёт о продвижении был отклонён из-за штатной отмены работника.
+// Контекст ctx передаётся обработчику Supervisor. Проверка нужна сразу после возврата false.
+func ProgressCanceled(ctx context.Context) bool {
+	// shutdown содержит сведения о текущем UDS-обработчике, если он запущен Supervisor.
+	shutdown, _ := ctx.Value(handlerShutdownKey{}).(*handlerShutdown)
+	return shutdown != nil && shutdown.progressCanceled.Load()
+}
+
+// MarkHandlerStopped сообщает Supervisor о подтверждённой причине предстоящего возврата обработчика.
+// Обработчик сохраняет исходную ошибку, а ctx связывает отметку с текущим UDS-соединением.
+func MarkHandlerStopped(ctx context.Context) {
+	// shutdown содержит сведения об остановке именно этого обработчика.
+	if shutdown, _ := ctx.Value(handlerShutdownKey{}).(*handlerShutdown); shutdown != nil {
+		shutdown.expected.Store(true)
+	}
+}
+
+// processResult передаёт исход единственного Wait и отдельное свидетельство сбоя очистки.
+type processResult struct {
+	// err содержит исход процесса в прежнем виде для результата работника и правил повторов.
+	err error
+	// unexpectedFailure отмечает отказ учёта, ожидания либо известный независимый отказ команды.
+	unexpectedFailure bool
+}
+
+// interruptedExitCode задаёт код FFmpeg, который может вернуть при обработанном сигнале остановки.
+const interruptedExitCode = 255
 
 // packetProgress хранит последние возрастающие DTS и время их получения отдельно для видео и аудио.
 type packetProgress struct {
@@ -291,10 +343,12 @@ func (p *packetProgress) health(now, start time.Time, c Config) error {
 	return nil
 }
 
-// Владеет пространством UDS, обработчиками и одним процессом до их завершения, включая поздний
-// построитель команды. Ошибки физической очистки возвращаются отдельно, а неподтверждённое завершение
-// сохраняет пути.
-func (s *Supervisor) runAttempt(parent context.Context, w Worker, id uint64) (retErr, cleanupErr error) {
+// runAttempt выполняет одну попытку w с номером id и сроком жизни parent. Владеет пространством
+// UDS, обработчиками и процессом до их завершения, включая поздний построитель команды.
+// retErr сохраняет результат для повтора, cleanupErr сообщает о физической очистке, diagnosticErr
+// сохраняет отфильтрованные от retErr самостоятельные ошибки UDS для журнала.
+// expectedStop отмечает штатную отмену без известной самостоятельной ошибки выполнения.
+func (s *Supervisor) runAttempt(parent context.Context, w Worker, id uint64) (retErr, cleanupErr, diagnosticErr error, expectedStop bool) {
 	s.progress.begin(id)
 	defer func() {
 		// Отмечает очистку как неподтверждённую при результате ErrCleanupPending, ErrPending или ErrUnknown.
@@ -306,6 +360,17 @@ func (s *Supervisor) runAttempt(parent context.Context, w Worker, id uint64) (re
 	// ctx ограничивает текущую попытку; cancelCause отменяет её с конкретной причиной отказа или
 	// остановки.
 	ctx, cancelCause := context.WithCancelCause(parent)
+	// parentStopped проверяет, что наблюдаемая причина отмены пришла от родительского контекста
+	// и не содержит самостоятельного отказа попытки.
+	parentStopped := func() bool {
+		// Признаёт только отмену родителя без дополнительных причин и исключает срок запуска.
+		return errors.Is(parent.Err(), context.Canceled) && errors.Is(context.Cause(ctx), context.Canceled) && IsShutdownDetail(context.Cause(ctx))
+	}
+	// stoppedBeforeStart подтверждает отмену родителя без дополнительной причины отказа err.
+	stoppedBeforeStart := func(err error) bool {
+		// Различает отмену родителя и отдельный сбой регистрации либо построения команды.
+		return parentStopped() && errors.Is(err, context.Canceled) && IsShutdownDetail(err)
+	}
 	// cancel отменяет текущую попытку с причиной context.Canceled при завершении её операций.
 	cancel := func() {
 		// Отменяет попытку с причиной context.Canceled.
@@ -319,7 +384,7 @@ func (s *Supervisor) runAttempt(parent context.Context, w Worker, id uint64) (re
 		// регистрации в ProcessScope.
 		ticket, err := w.ProcessScope.Register(ctx, "ffmpeg-attempt")
 		if err != nil {
-			return err, nil
+			return err, nil, nil, stoppedBeforeStart(err)
 		}
 		defer func() {
 			// Завершает зарегистрированную операцию ffmpeg-attempt с отдельным сроком и присоединяет ошибку к
@@ -349,9 +414,9 @@ func (s *Supervisor) runAttempt(parent context.Context, w Worker, id uint64) (re
 		// partial раскрывает отказ частичного создания Namespace; ok показывает наличие
 		// отдельной ошибки очистки.
 		if partial, ok := errors.AsType[*namespaceCreationError](err); ok {
-			return err, partial.cleanup
+			return err, partial.cleanup, nil, false
 		}
-		return err, nil
+		return err, nil, nil, stoppedBeforeStart(err)
 	}
 	// shutdownDone подтверждает завершение закрытия дескрипторов Namespace после отмены попытки.
 	shutdownDone := make(chan struct{})
@@ -369,8 +434,8 @@ func (s *Supervisor) runAttempt(parent context.Context, w Worker, id uint64) (re
 	var ioWG sync.WaitGroup
 	// ioResults принимает по одному результату каждого направления без ожидания читателя.
 	ioResults := make(chan handlerResult, 2)
-	// handlerErrors сохраняет ошибки обоих направлений для сбора после завершения обработчиков.
-	var handlerErrors [2]error
+	// handlerOutcomes сохраняет результаты обоих направлений до завершения обработчиков.
+	var handlerOutcomes [2]handlerResult
 	// progress хранит проверенные продвижения выходных DTS для готовности и контроля зависания.
 	progress := &packetProgress{}
 	// startupJoined подтверждает завершение обработчика срока запуска, если таймер уже сработал.
@@ -397,8 +462,10 @@ func (s *Supervisor) runAttempt(parent context.Context, w Worker, id uint64) (re
 			<-startupJoined
 		}
 	}()
+	// outputShutdown переносит причину отказа передачи прогресса к выходному читателю текущей попытки.
+	outputShutdown := &handlerShutdown{}
 	// handler принимает одно UDS-соединение, выполняет переданный обработчик и сохраняет исход
-	// закрытия направления.
+	// закрытия направления вместе с причиной остановки, известной на момент возврата.
 	handler := func(accept func() (net.Conn, error), fn IOHandler, report Progress, output bool) {
 		// Принимает одно направление UDS, выполняет его обработчик и закрывает соединение; сохраняет ошибки
 		// направления и передаёт результат владельцу попытки.
@@ -407,12 +474,22 @@ func (s *Supervisor) runAttempt(parent context.Context, w Worker, id uint64) (re
 		// c содержит соединение выбранного направления; acceptErr накапливает отказ приёма,
 		// обработки и закрытия этого соединения.
 		c, acceptErr := accept()
+		// expectedStop хранит подтверждённую обработчиком причину остановки данного направления.
+		expectedStop := false
 		if acceptErr == nil {
-			acceptErr = fn(ctx, c, report)
+			// shutdown передаёт метаданные только текущего направления, а handlerCtx связывает их с fn.
+			shutdown := outputShutdown
+			if !output {
+				shutdown = &handlerShutdown{}
+			}
+			handlerCtx := context.WithValue(ctx, handlerShutdownKey{}, shutdown)
+			acceptErr = fn(handlerCtx, c, report)
+			expectedStop = acceptErr != nil && shutdown.expected.Load()
 			// closeErr содержит ошибку закрытия соединения после возврата обработчика.
 			closeErr := c.Close()
 			if closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
 				acceptErr = errors.Join(acceptErr, closeErr)
+				expectedStop = false
 			}
 		}
 		// index выбирает ячейку ошибки входного либо выходного направления.
@@ -420,8 +497,13 @@ func (s *Supervisor) runAttempt(parent context.Context, w Worker, id uint64) (re
 		if output {
 			index = 1
 		}
-		handlerErrors[index] = acceptErr
-		ioResults <- handlerResult{output: output, err: acceptErr}
+		// shutdownDetail отличает остановку от ошибки формата, прогресса, сети или очистки.
+		shutdownDetail := expectedStop || IsShutdownDetail(acceptErr)
+		// outcome сохраняет исход и известную причину до того, как управляющая горутина отменит попытку.
+		outcome := handlerResult{output: output, err: acceptErr, shutdownDetail: shutdownDetail,
+			expectedStop: expectedStop || shutdownDetail && parentStopped()}
+		handlerOutcomes[index] = outcome
+		ioResults <- outcome
 	}
 	if w.Topology == Duplex {
 		ioWG.Add(1)
@@ -435,6 +517,7 @@ func (s *Supervisor) runAttempt(parent context.Context, w Worker, id uint64) (re
 		// Принимает продвижение DTS выходной дорожки, пока контекст попытки не отменён.
 
 		if ctx.Err() != nil {
+			outputShutdown.progressCanceled.Store(parentStopped())
 			return false
 		}
 		return progress.report(t, dts)
@@ -451,10 +534,24 @@ func (s *Supervisor) runAttempt(parent context.Context, w Worker, id uint64) (re
 			cleanupErr = errors.Join(cleanupErr, shutdownErr)
 		}
 		ioWG.Wait()
-		// handlerErr содержит очередную сохранённую ошибку направления для присоединения после
+		// outcome содержит очередную сохранённую ошибку направления и причину остановки для сбора после
 		// завершения UDS-обработчиков.
-		for _, handlerErr := range handlerErrors {
-			if handlerErr != nil && !errors.Is(handlerErr, io.EOF) && !errors.Is(handlerErr, context.Canceled) && !errors.Is(handlerErr, net.ErrClosed) {
+		for _, outcome := range handlerOutcomes {
+			// handlerErr хранит исход данного направления в прежнем виде для результата и повторов.
+			handlerErr := outcome.err
+			if handlerErr == nil {
+				continue
+			}
+			// ignoredByResult сохраняет прежний фильтр ошибок UDS для результата выполнения и повторов.
+			ignoredByResult := errors.Is(handlerErr, io.EOF) || errors.Is(handlerErr, context.Canceled) || errors.Is(handlerErr, net.ErrClosed)
+			if !outcome.shutdownDetail {
+				expectedStop = false
+			}
+			// diagnosticErr сохраняет смешанную ошибку, которую прежний фильтр ниже может исключить из retErr.
+			if !outcome.shutdownDetail && ignoredByResult {
+				diagnosticErr = errors.Join(diagnosticErr, handlerErr)
+			}
+			if !ignoredByResult {
 				retErr = errors.Join(retErr, handlerErr)
 			}
 		}
@@ -464,7 +561,7 @@ func (s *Supervisor) runAttempt(parent context.Context, w Worker, id uint64) (re
 		cleanupErr = errors.Join(cleanupErr, n.Close())
 	}()
 	if ctx.Err() != nil {
-		return context.Cause(ctx), nil
+		return context.Cause(ctx), nil, nil, parentStopped()
 	}
 	// command содержит команду и дескрипторы, возвращённые построителем для текущей попытки.
 	command, err := w.Command(ctx, Attempt{ID: id, InputPath: n.InputPath, OutputPath: n.OutputPath})
@@ -481,44 +578,53 @@ func (s *Supervisor) runAttempt(parent context.Context, w Worker, id uint64) (re
 		}
 	}()
 	if err != nil {
-		return errors.Join(err, context.Cause(ctx)), nil
+		// cause фиксирует причину отмены при возврате построителя, включая самостоятельный тайм-аут запуска.
+		cause := context.Cause(ctx)
+		return errors.Join(err, cause), nil, nil,
+			command.ExpectedStop && (cause == nil || parentStopped()) || stoppedBeforeStart(err)
 	}
 	if ctx.Err() != nil {
-		return context.Cause(ctx), nil
+		return context.Cause(ctx), nil, nil, parentStopped()
 	}
 	if (w.Topology == FileInput && len(command.ExtraFiles) != 1) || (w.Topology == Duplex && len(command.ExtraFiles) != 0) {
-		return fmt.Errorf("%w: несогласованное владение ExtraFiles", ErrInvalidSupervisor), nil
+		return fmt.Errorf("%w: несогласованное владение ExtraFiles", ErrInvalidSupervisor), nil, nil, false
 	}
 	if w.Topology == FileInput {
 		// file содержит единственный входной дескриптор MP4 в режиме FileInput.
 		file := command.ExtraFiles[0]
 		if file == nil {
-			return fmt.Errorf("%w: отсутствует дескриптор файла", ErrInvalidSupervisor), nil
+			return fmt.Errorf("%w: отсутствует дескриптор файла", ErrInvalidSupervisor), nil, nil, false
 		}
 		// info содержит метаданные входного дескриптора для проверки обычного файла; err
 		// сообщает об отказе их чтения.
 		info, err := file.Stat()
 		if err != nil {
-			return err, nil
+			return err, nil, nil, false
 		}
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("%w: требуется обычный файл", ErrInvalidSupervisor), nil
+			return fmt.Errorf("%w: требуется обычный файл", ErrInvalidSupervisor), nil, nil, false
 		}
 		if _, err = file.Seek(0, io.SeekStart); err != nil {
-			return err, nil
+			return err, nil, nil, false
 		}
 	}
 	if len(command.Args) > s.config.MaxCommandArgs || !validCommand(command.Binary, command.Args, s.config.MaxCommandBytes) {
-		return fmt.Errorf("%w: команда превышает бюджет", ErrInvalidSupervisor), nil
+		return fmt.Errorf("%w: команда превышает бюджет", ErrInvalidSupervisor), nil, nil, false
 	}
-	// argv копируются до передачи процессу и диагностики.
+	// Копия command.Args сохраняет аргументы попытки до передачи процессу и диагностике.
 	command.Args = append([]string(nil), command.Args...)
 	s.queue.push(Diagnostic{Time: time.Now(), Attempt: id, Kind: "command", Args: append([]string{command.Binary}, command.Args...)})
 	// processDone передаёт исход единственного ожидания запущенного процесса.
 	processDone, err := s.startProcess(ctx, w.ProcessScope, command, id)
 	if err != nil {
-		return err, nil
+		return err, nil, nil, stoppedBeforeStart(err)
 	}
+	// processFinished отмечает, что исход процесса уже был готов при выборе отмены родителя.
+	processFinished := false
+	// checkProcess запрашивает проверку уже доступного результата перед отменой попытки.
+	checkProcess := false
+	// processOutcome сохраняет уже готовый исход процесса, пока контроллер завершает попытку.
+	var processOutcome processResult
 	// ticker задаёт период проверки продвижения выходных дорожек.
 	ticker := time.NewTicker(s.config.WatchdogInterval)
 	defer ticker.Stop()
@@ -531,13 +637,11 @@ func (s *Supervisor) runAttempt(parent context.Context, w Worker, id uint64) (re
 selectLoop:
 	for {
 		select {
-		// drain ограничивает дочитывание выходного соединения после успешного завершения
-		// процесса.
-		// ready показывает наличие первых пакетов обеих дорожек после завершения процесса и
-		// дочитывания выхода.
-		case err = <-processDone:
+		case processOutcome = <-processDone:
+			err = processOutcome.err
 			if ctx.Err() != nil {
-				return errors.Join(context.Cause(ctx), err), nil
+				// Проверяет причину исхода, поскольку сигнал остановки может опередить обработку отмены.
+				return errors.Join(context.Cause(ctx), err), nil, nil, parentStopped() && !processOutcome.unexpectedFailure
 			}
 			if err != nil {
 				progress.mu.Lock()
@@ -546,11 +650,12 @@ selectLoop:
 				ready := progress.seen[0] && progress.seen[1]
 				progress.mu.Unlock()
 				if !ready {
-					return errors.Join(ErrPrematureExit, err), nil
+					return errors.Join(ErrPrematureExit, err), nil, nil, false
 				}
-				return err, nil
+				return err, nil, nil, false
 			}
-			// Wait не доказывает, что получатель уже прочитал переданный сокету хвост.
+			// drain ограничивает дочитывание выходного соединения. Wait может завершиться раньше чтения
+			// переданного сокету хвоста.
 			drain := time.NewTimer(s.config.ShutdownTimeout)
 			for !outputFinished {
 				select {
@@ -562,23 +667,24 @@ selectLoop:
 					}
 					if result.err != nil && !errors.Is(result.err, io.EOF) && result.output {
 						drain.Stop()
-						return result.err, nil
+						return result.err, nil, nil, result.expectedStop
 					}
 				case <-ctx.Done():
 					drain.Stop()
-					return context.Cause(ctx), nil
+					return context.Cause(ctx), nil, nil, parentStopped()
 				case <-drain.C:
-					return ErrOutputDrainTimeout, nil
+					return ErrOutputDrainTimeout, nil, nil, false
 				}
 			}
 			drain.Stop()
 			progress.mu.Lock()
+			// ready показывает получение обеих дорожек после завершения процесса и дочитывания выхода.
 			ready := progress.seen[0] && progress.seen[1]
 			progress.mu.Unlock()
 			if !ready {
-				return ErrPrematureExit, nil
+				return ErrPrematureExit, nil, nil, false
 			}
-			return nil, nil
+			return nil, nil, nil, false
 		// result содержит исход завершившегося направления UDS во время наблюдения за процессом.
 		case result := <-ioResults:
 			if result.output {
@@ -589,9 +695,13 @@ selectLoop:
 				continue
 			}
 			reason = err
+			expectedStop = result.expectedStop
+			checkProcess = expectedStop
 			break selectLoop
 		case <-ctx.Done():
 			reason = context.Cause(ctx)
+			expectedStop = parentStopped()
+			checkProcess = true
 			break selectLoop
 		// now содержит время очередной проверки сроков продвижения дорожек.
 		case now := <-ticker.C:
@@ -601,7 +711,19 @@ selectLoop:
 			}
 		}
 	}
+	if checkProcess {
+		// Присоединяет доступный исход процесса и проверяет его причину по тем же признакам.
+		select {
+		case processOutcome = <-processDone:
+			processFinished = true
+			expectedStop = expectedStop && !processOutcome.unexpectedFailure
+		default:
+		}
+	}
 	cancel()
+	if processFinished {
+		return errors.Join(reason, processOutcome.err), nil, diagnosticErr, expectedStop
+	}
 	// При ProcessScope отмена закрывает lifeline; gost-process-helper выполняет Interrupt, Kill и Wait.
 	// Прямой запуск без ProcessScope использует CommandContext и WaitDelay.
 	// deadline отсчитывает GracePeriod и KillTimeout после отмены; его истечение сохраняет
@@ -609,19 +731,46 @@ selectLoop:
 	deadline := time.NewTimer(s.config.GracePeriod + s.config.KillTimeout)
 	defer deadline.Stop()
 	select {
-	case err = <-processDone:
-		return errors.Join(reason, err), nil
+	case processOutcome = <-processDone:
 	case <-deadline.C:
 		s.queue.push(Diagnostic{Time: time.Now(), Attempt: id, Kind: "cleanup_pending", Message: ErrCleanupPending.Error()})
 		// Истечение срока не подтверждает очистку: единственный владелец продолжает ждать процесс через Wait.
-		err = <-processDone
-		return errors.Join(reason, err), nil
+		processOutcome = <-processDone
 	}
+	return errors.Join(reason, processOutcome.err), nil, diagnosticErr, expectedStop && !processOutcome.unexpectedFailure
+}
+
+// IsShutdownDetail распознаёт только отмену, закрытие UDS и EOF без присоединённой ошибки отказа.
+func IsShutdownDetail(err error) bool {
+	if err == nil {
+		return false
+	}
+	// joined проверяет объединённую ошибку, а ok отмечает наличие нескольких причин.
+	// causes содержит все причины errors.Join и позволяет сохранить самостоятельный отказ рядом с остановкой.
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		causes := joined.Unwrap()
+		if len(causes) == 0 {
+			return false
+		}
+		// cause содержит очередную причину объединённой ошибки для отдельной проверки.
+		for _, cause := range causes {
+			if !IsShutdownDetail(cause) {
+				return false
+			}
+		}
+		return true
+	}
+	// wrapped проверяет обычную обёртку, а ok отмечает её наличие.
+	// Исходная причина wrapped сохраняет тип отмены или закрытия.
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		return IsShutdownDetail(wrapped.Unwrap())
+	}
+	return err == context.Canceled || err == net.ErrClosed || err == io.EOF
 }
 
 // Запускает управляемый Scope либо явный прямой тестовый процесс и возвращает канал единственного
 // ожидания; stdout одновременно передаётся в диагностику и ограниченный разбор отчётов прогресса.
-func (s *Supervisor) startProcess(ctx context.Context, scope *processowner.Scope, command Command, id uint64) (<-chan error, error) {
+func (s *Supervisor) startProcess(ctx context.Context, scope *processowner.Scope, command Command, id uint64) (<-chan processResult, error) {
 	// parser разбирает отчёты progress из stdout только текущей физической попытки.
 	parser := newProgressParser(s.config.Progress, &s.progress, id)
 	// stdout передаёт стандартный вывод процесса в диагностику и разбор progress.
@@ -629,7 +778,7 @@ func (s *Supervisor) startProcess(ctx context.Context, scope *processowner.Scope
 	// stderr передаёт стандартный поток ошибок процесса в диагностику без разбора progress.
 	stderr := &diagnosticWriter{queue: s.queue, attempt: id, kind: "stderr", chunk: s.config.DiagnosticChunkBytes}
 	// done передаёт единственный результат ожидания процесса после завершения разбора progress.
-	done := make(chan error, 1)
+	done := make(chan processResult, 1)
 	if scope != nil {
 		// process представляет процесс, запущенный через Scope; err сообщает об отказе его
 		// запуска.
@@ -649,7 +798,12 @@ func (s *Supervisor) startProcess(ctx context.Context, scope *processowner.Scope
 			if !result.Joined {
 				waitErr = errors.Join(waitErr, ErrCleanupPending)
 			}
-			done <- errors.Join(result.Err, waitErr)
+			// failedWithoutExitCode отмечает отказ без обычного кода, включая ошибку запуска helper-цели.
+			failedWithoutExitCode := result.Err != nil && result.ExitCode == -1 && !result.ShutdownSignal
+			done <- processResult{
+				err:               errors.Join(result.Err, waitErr),
+				unexpectedFailure: result.CleanupFailed || waitErr != nil || failedWithoutExitCode || ordinaryFailureExit(result.ExitCode),
+			}
 		}()
 		return done, nil
 	}
@@ -681,7 +835,21 @@ func (s *Supervisor) startProcess(ctx context.Context, scope *processowner.Scope
 		// err содержит исход единственного Wait прямого тестового процесса.
 		err := cmd.Wait()
 		parser.finish()
-		done <- err
+		// unexpectedFailure отмечает отказ Wait или выход, который не соответствует способам
+		// остановки прямой команды через Interrupt или Kill.
+		unexpectedFailure := err != nil && !errors.Is(err, context.Canceled)
+		// exit содержит типизированный итог целевого процесса, если exited подтверждает его наличие.
+		if exit, exited := errors.AsType[*exec.ExitError](err); exited {
+			// status содержит системную причину выхода, а ok подтверждает наличие Unix-статуса.
+			status, ok := exit.Sys().(syscall.WaitStatus)
+			unexpectedFailure = !ok || ordinaryFailureExit(exit.ExitCode()) ||
+				status.Signaled() && status.Signal() != syscall.SIGINT && status.Signal() != syscall.SIGKILL
+		}
+		done <- processResult{err: err, unexpectedFailure: unexpectedFailure}
 	}()
 	return done, nil
 }
+
+// ordinaryFailureExit распознаёт положительный код отказа, исключая код реакции FFmpeg на сигнал.
+// Завершение без обычного кода проверяется отдельно по результату Wait.
+func ordinaryFailureExit(code int) bool { return code > 0 && code != interruptedExitCode }

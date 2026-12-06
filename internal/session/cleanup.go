@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"github.com/GregoryGost/gost-restreamer/internal/core"
+	"github.com/GregoryGost/gost-restreamer/internal/media/ffmpeg"
 	"github.com/GregoryGost/gost-restreamer/internal/processowner"
 )
 
@@ -46,7 +47,11 @@ func (m *Manager) reconcileCleanup(ctx context.Context) {
 		cleanup, stop := context.WithTimeout(ctx, m.config.OperationTimeout)
 		err = m.cleanupRuntime(cleanup, intent)
 		stop()
-		if err != nil && !errors.Is(err, processowner.ErrPending) && !errors.Is(err, core.ErrNotReady) && !errors.Is(err, context.DeadlineExceeded) {
+		// pendingGroup сообщает о неподтверждённой физической остановке группы, включая случай,
+		// когда она завершила ожидание по сроку самого reconcile.
+		pendingGroup := errors.Is(err, ffmpeg.ErrCleanupPending)
+		if err != nil && (pendingGroup ||
+			!errors.Is(err, processowner.ErrPending) && !errors.Is(err, core.ErrNotReady) && !errors.Is(err, context.DeadlineExceeded)) {
 			m.log(err, "runtime_cleanup")
 		}
 	}
