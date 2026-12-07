@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
-      image: golang:1.27.3-trixie
+      image: golang:1.27.4-trixie
     # CGO_ENABLED включает SQLite-драйвер; GOTOOLCHAIN запрещает загрузку другого SDK,
     # GOWORK отключает внешнюю рабочую область, GOFLAGS сохраняет модули без изменений.
     # GOOS и GOARCH выбирают ту же целевую платформу, что и сборка пакетов.

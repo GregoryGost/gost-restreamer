@@ -6,7 +6,7 @@ set -eu
 : "${DEB_VERSION:?Нужна Debian-версия}"
 # VERSION задаёт полную версию поставки, MERGE_SHA — проверяемый коммит, DEB_VERSION — соответствующую версию dpkg.
 test "$(go env GOOS)/$(go env GOARCH)/$(go env CGO_ENABLED)" = linux/amd64/1
-test "$(go env GOVERSION)" = go1.27.3
+test "$(go env GOVERSION)" = go1.27.4
 test "$(git rev-parse HEAD)" = "$MERGE_SHA"
 
 # archive, deb и sums называют архив, Debian-пакет и манифест SHA-256 одной проверяемой поставки.
