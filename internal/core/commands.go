@@ -502,7 +502,7 @@ func (s *Service) sessionCommandFenced(ctx context.Context, request SessionComma
 	var result CommandReceipt
 	// accepted отмечает принятое изменение или тождественный повтор внутри успешной транзакции.
 	accepted := false
-	err = s.uow.Write(ctx, func(r Repositories) error {
+	err = s.commandWrite(ctx, func(r Repositories, entries *[]commandLogEntry) error {
 		// В повторяемой транзакции сбрасывает захваченный результат, сверяет прежнюю квитанцию и
 		// необязательный ExecutionFence, затем сохраняет остановку либо паузу Session вместе с квитанцией.
 
@@ -558,7 +558,7 @@ func (s *Service) sessionCommandFenced(ctx context.Context, request SessionComma
 				if err = stopSession(ctx, r, &session); err != nil {
 					return err
 				}
-				if err = cancelCommands(ctx, r, session.ID, "", "", false); err != nil {
+				if err = cancelCommands(ctx, r, entries, session, nil, "", false); err != nil {
 					return err
 				}
 				session.Record, err = revise(session.Record)
@@ -575,7 +575,7 @@ func (s *Service) sessionCommandFenced(ctx context.Context, request SessionComma
 			}
 			// old сохраняет ожидаемую ревизию изменяемой записи управления.
 			old := session.Revision
-			if err = cancelCommands(ctx, r, session.ID, "", "", true); err != nil {
+			if err = cancelCommands(ctx, r, entries, session, nil, "", true); err != nil {
 				return err
 			}
 			session.DesiredPaused = kind == CommandPauseSession
@@ -596,6 +596,9 @@ func (s *Service) sessionCommandFenced(ctx context.Context, request SessionComma
 		}
 		if err = s.accept(ctx, r, result); err != nil {
 			return err
+		}
+		if terminal {
+			recordCommandLog(entries, "already_stopped", result, session.StreamID, nil)
 		}
 		accepted = true
 		return nil
@@ -718,7 +721,7 @@ func (s *Service) outputCommandFenced(ctx context.Context, request OutputCommand
 	var result CommandReceipt
 	// accepted отмечает принятое изменение или тождественный повтор внутри успешной транзакции.
 	accepted := false
-	err = s.uow.Write(ctx, func(r Repositories) error {
+	err = s.commandWrite(ctx, func(r Repositories, entries *[]commandLogEntry) error {
 		// В повторяемой транзакции сбрасывает захваченный результат, проверяет необязательный ExecutionFence и
 		// сохраняет запуск, остановку либо отсоединение выхода вместе с поколением, очисткой и квитанцией.
 
@@ -801,7 +804,7 @@ func (s *Service) outputCommandFenced(ctx context.Context, request OutputCommand
 			if err = stopOutput(ctx, r, session, &o, true); err != nil {
 				return err
 			}
-			if err = cancelCommands(ctx, r, session.ID, o.ID, "", false); err != nil {
+			if err = cancelCommands(ctx, r, entries, session, &o, "", false); err != nil {
 				return err
 			}
 			if kind == CommandDetachOutput {
@@ -839,6 +842,9 @@ func (s *Service) outputCommandFenced(ctx context.Context, request OutputCommand
 		}
 		if err = s.accept(ctx, r, result); err != nil {
 			return err
+		}
+		if result.Status.Terminal() {
+			recordCommandLog(entries, "no_cleanup_pending", result, session.StreamID, &o)
 		}
 		accepted = true
 		return nil
@@ -963,11 +969,14 @@ func releaseOutputHolds(ctx context.Context, r Repositories, session Session, o 
 	return r.Runtime.ReleaseHolds(ctx, session.ID, o.ID)
 }
 
-// cancelCommands прерывает незавершённые квитанции указанной сессии или выхода, пропуская exclude;
-// pauseOnly ограничивает отмену командами Pause/Resume.
-func cancelCommands(ctx context.Context, r Repositories, sessionID, outputID, exclude ID, pauseOnly bool) error {
+// cancelCommands прерывает незавершённые квитанции session либо одного output, пропуская exclude.
+// pauseOnly ограничивает отмену командами Pause/Resume. entries принимает снимки изменённых квитанций.
+func cancelCommands(ctx context.Context, r Repositories, entries *[]commandLogEntry, session Session, output *SessionOutput, exclude ID, pauseOnly bool) error {
 	// q задаёт фильтры и границу постраничного обхода сохраняемых записей.
-	q := ListQuery{Limit: MaxListLimit, SessionID: sessionID, OutputID: outputID, PendingOnly: true}
+	q := ListQuery{Limit: MaxListLimit, SessionID: session.ID, PendingOnly: true}
+	if output != nil {
+		q.OutputID = output.ID
+	}
 	for {
 		// commands содержит страницу незавершённых квитанций управления. err сообщает об ошибке
 		// чтения незавершённых квитанций.
@@ -995,6 +1004,7 @@ func cancelCommands(ctx context.Context, r Repositories, sessionID, outputID, ex
 			if err = r.Runtime.UpdateReceipt(ctx, c, old); err != nil {
 				return err
 			}
+			recordCommandLog(entries, "superseded", c, session.StreamID, output)
 		}
 		if len(commands) < q.Limit {
 			return nil
@@ -1032,9 +1042,10 @@ func hasRuntimeCleanup(ctx context.Context, r Repositories, sessionID, outputID 
 	}
 }
 
-// settleCleanupCommands завершает ожидающие Stop/Detach выхода после очистки прежнего поколения той же
-// incarnation; очистка Session эти квитанции здесь не меняет.
-func settleCleanupCommands(ctx context.Context, r Repositories, intent CleanupIntent) error {
+// settleCleanupCommands завершает ожидающие Stop/Detach выхода после очистки прежнего поколения той
+// же incarnation. intent адресует очищенное исполнение, output содержит уже прочитанный выход.
+// entries получает снимки изменённых квитанций. Очистка Session эти квитанции здесь не меняет.
+func settleCleanupCommands(ctx context.Context, r Repositories, entries *[]commandLogEntry, intent CleanupIntent, output *SessionOutput) error {
 	if intent.OutputID == "" {
 		return nil
 	}
@@ -1065,6 +1076,7 @@ func settleCleanupCommands(ctx context.Context, r Repositories, intent CleanupIn
 			if err = r.Runtime.UpdateReceipt(ctx, c, old); err != nil {
 				return err
 			}
+			recordCommandLog(entries, "cleanup_confirmed", c, intent.StreamID, output)
 		}
 		if len(commands) < q.Limit {
 			return nil

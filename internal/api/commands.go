@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"log/slog"
 
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 )
@@ -77,22 +78,23 @@ func accepted(r core.CommandReceipt) *Created[ReceiptDTO] {
 	return &Created[ReceiptDTO]{Prefix + "/commands/" + string(r.ID), receiptDTO(r)}
 }
 
-// output читает Session и Output и отклоняет выход, принадлежащий другой сессии, как отсутствующий
-// вложенный ресурс.
-func (a *API) output(ctx context.Context, sessionID, outputID string) (core.SessionOutput, error) {
-	// e содержит отказ чтения родительской Session до проверки вложенного выхода.
-	if _, e := a.config.Core.GetSession(ctx, core.ID(sessionID)); e != nil {
-		return core.SessionOutput{}, e
+// output читает Session и Output и возвращает их при совпадении родителя. Чужой выход считается
+// отсутствующим вложенным ресурсом.
+func (a *API) output(ctx context.Context, sessionID, outputID string) (core.Session, core.SessionOutput, error) {
+	// session содержит родительский запуск, а e сообщает об отказе его чтения.
+	session, e := a.config.Core.GetSession(ctx, core.ID(sessionID))
+	if e != nil {
+		return session, core.SessionOutput{}, e
 	}
 	// o содержит сохранённый выход; e содержит отказ его чтения перед проверкой SessionID.
 	o, e := a.config.Core.GetOutput(ctx, core.ID(outputID))
 	if e != nil {
-		return o, e
+		return session, o, e
 	}
 	if o.SessionID != core.ID(sessionID) {
-		return core.SessionOutput{}, reasonError(core.ErrNotFound, "nested_resource_not_found", "")
+		return session, core.SessionOutput{}, reasonError(core.ErrNotFound, "nested_resource_not_found", "")
 	}
-	return o, nil
+	return session, o, nil
 }
 
 // registerCommands публикует историю и асинхронные команды Session/Output с квитанциями 202. Вложенные
@@ -137,6 +139,9 @@ func (a *API) registerCommands() {
 	register(a, op, func(ctx context.Context, i *StartInput) (*Created[ReceiptDTO], error) {
 		// Передаёт выбранные назначения диспетчеру запуска и возвращает квитанцию принятой команды.
 
+		// d сохраняет исходные StreamID и явный выбор назначений до выдачи квитанции.
+		d := beginCommand(ctx, "start_session", i.Body.RequestID, slog.String("stream_id", i.ID),
+			slog.Any("destination_ids", i.Body.DestinationIDs))
 		if a.config.Commands == nil {
 			return nil, unavailable()
 		}
@@ -149,7 +154,7 @@ func (a *API) registerCommands() {
 		}
 		// r содержит квитанцию принятия запуска; e содержит отказ владельца сессий.
 		r, e := a.config.Commands.StartSession(ctx, core.StartSessionRequest{RequestID: i.Body.RequestID, StreamID: core.ID(i.ID), DestinationIDs: ids})
-		return accepted(r), e
+		return d.response(r, e)
 	})
 	// route задаёт очередной маршрут остановки, паузы или возобновления Session с соответствующей
 	// функцией команды.
@@ -157,12 +162,14 @@ func (a *API) registerCommands() {
 		// suffix задаёт окончание пути команды Session; id задаёт её OperationID; summary задаёт
 		// публичное описание операции.
 		suffix, id, summary string
+		// kind связывает HTTP-команду с одноимённой операцией журнала исполнения.
+		kind core.CommandKind
 		// call передаёт выбранную команду Session соответствующей операции владельца сессий.
 		call func(context.Context, core.SessionCommand) (core.CommandReceipt, error)
 	}{
-		{"stop", "stop-session", "Принять команду остановки запуска.", a.stopSession},
-		{"pause", "pause-session", "Принять команду ручной паузы.", a.pauseSession},
-		{"resume", "resume-session", "Принять команду возобновления.", a.resumeSession},
+		{"stop", "stop-session", "Принять команду остановки запуска.", core.CommandStopSession, a.stopSession},
+		{"pause", "pause-session", "Принять команду ручной паузы.", core.CommandPauseSession, a.pauseSession},
+		{"resume", "resume-session", "Принять команду возобновления.", core.CommandResumeSession, a.resumeSession},
 	} {
 		op = operation("POST", "/sessions/{id}/"+route.suffix, route.id, route.summary)
 		op.DefaultStatus = 202
@@ -170,9 +177,11 @@ func (a *API) registerCommands() {
 			// Передаёт команду Session выбранной операции остановки, паузы или возобновления и формирует ссылку на
 			// квитанцию.
 
+			// d связывает запрос выбранного действия с Session из пути до выдачи квитанции.
+			d := beginCommand(ctx, string(route.kind), i.Body.RequestID, slog.String("session_id", i.ID))
 			// r содержит квитанцию выбранной команды Session; e содержит отказ её принятия.
 			r, e := route.call(ctx, core.SessionCommand{RequestID: i.Body.RequestID, SessionID: core.ID(i.ID)})
-			return accepted(r), e
+			return d.response(r, e)
 		})
 	}
 	register(a, operation("GET", "/sessions/{id}/outputs", "list-session-outputs", "Сохранённые выходы запуска."), func(ctx context.Context, i *NestedListInput) (*Result[PageDTO[OutputDTO]], error) {
@@ -197,13 +206,16 @@ func (a *API) registerCommands() {
 	register(a, op, func(ctx context.Context, i *AddOutputInput) (*Created[ReceiptDTO], error) {
 		// Передаёт диспетчеру добавление назначения к Session и возвращает квитанцию команды.
 
+		// d сохраняет родительскую Session и выбранное назначение до выдачи квитанции.
+		d := beginCommand(ctx, "add_output", i.Body.RequestID, slog.String("session_id", i.ID),
+			slog.String("destination_id", i.Body.DestinationID))
 		if a.config.Commands == nil {
 			return nil, unavailable()
 		}
 		// r содержит квитанцию добавления выхода; e содержит отказ принятия команды с выбранным
 		// назначением.
 		r, e := a.config.Commands.AddOutput(ctx, core.AddOutputRequest{RequestID: i.Body.RequestID, SessionID: core.ID(i.ID), DestinationID: core.ID(i.Body.DestinationID)})
-		return accepted(r), e
+		return d.response(r, e)
 	})
 	register(a, operation("GET", "/sessions/{id}/outputs/{outputId}", "get-output", "Получить снимок и текущие наблюдения выхода."), func(ctx context.Context, i *OutputIDInput) (*Result[OutputDetailDTO], error) {
 		// Возвращает сохранённый выход вместе с доступными наблюдениями его точного исполнения.
@@ -218,12 +230,14 @@ func (a *API) registerCommands() {
 		// suffix задаёт окончание пути команды выхода; id задаёт OperationID; summary задаёт
 		// публичное описание команды.
 		suffix, id, summary string
+		// kind связывает HTTP-команду выхода с операцией журнала исполнения.
+		kind core.CommandKind
 		// call передаёт выбранную команду выхода соответствующей операции владельца сессий.
 		call func(context.Context, core.OutputCommand) (core.CommandReceipt, error)
 	}{
-		{"start", "start-output", "Принять команду запуска выхода.", a.startOutput},
-		{"stop", "stop-output", "Принять команду остановки выхода.", a.stopOutput},
-		{"detach", "detach-output", "Принять команду отсоединения выхода.", a.detachOutput},
+		{"start", "start-output", "Принять команду запуска выхода.", core.CommandStartOutput, a.startOutput},
+		{"stop", "stop-output", "Принять команду остановки выхода.", core.CommandStopOutput, a.stopOutput},
+		{"detach", "detach-output", "Принять команду отсоединения выхода.", core.CommandDetachOutput, a.detachOutput},
 	} {
 		op = operation("POST", "/sessions/{id}/outputs/{outputId}/"+route.suffix, route.id, route.summary)
 		op.DefaultStatus = 202
@@ -231,14 +245,22 @@ func (a *API) registerCommands() {
 			// Проверяет принадлежность выхода Session перед передачей выбранной команды управления и выдачей
 			// квитанции.
 
-			// e содержит отказ проверки принадлежности выхода указанной Session до принятия
-			// команды.
-			if _, e := a.output(ctx, i.ID, i.OutputID); e != nil {
+			// d сохраняет идентификаторы пути, даже если проверка вложенного ресурса откажет.
+			d := beginCommand(ctx, string(route.kind), i.Body.RequestID, slog.String("session_id", i.ID),
+				slog.String("output_id", i.OutputID))
+			// session содержит прочитанный родительский запуск; output содержит проверенный выход,
+			// а e сообщает об отказе проверки его принадлежности Session.
+			session, output, e := a.output(ctx, i.ID, i.OutputID)
+			if session.StreamID != "" {
+				d.attrs = append(d.attrs, slog.String("stream_id", string(session.StreamID)))
+			}
+			if e != nil {
 				return nil, e
 			}
+			d.attrs = append(d.attrs, slog.String("destination_id", string(output.Snapshot.Destination.ID)))
 			// r содержит квитанцию команды выхода; e содержит отказ её принятия.
 			r, e := route.call(ctx, core.OutputCommand{RequestID: i.Body.RequestID, OutputID: core.ID(i.OutputID)})
-			return accepted(r), e
+			return d.response(r, e)
 		})
 	}
 }
@@ -317,7 +339,7 @@ type OutputDetailDTO struct {
 func (a *API) outputDetail(ctx context.Context, sessionID, outputID string) (OutputDetailDTO, error) {
 	// o содержит сохранённый выход проверенной Session; e содержит отказ проверки вложенного
 	// ресурса.
-	o, e := a.output(ctx, sessionID, outputID)
+	_, o, e := a.output(ctx, sessionID, outputID)
 	if e != nil {
 		return OutputDetailDTO{}, e
 	}

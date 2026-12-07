@@ -1156,7 +1156,10 @@ func (s *Service) FailOutput(ctx context.Context, owner *OutputObserver, reason 
 	}
 	// f сохраняет точную идентичность отказавшего исполнения выхода.
 	f := owner.ExecutionFence()
-	return uow.WriteOwned(ctx, owner, func(r Repositories) error {
+	return writeCommandJournal(ctx, func(transaction func(Repositories) error) error {
+		// Сохраняет прежнюю запись под точным допуском OutputObserver.
+		return uow.WriteOwned(ctx, owner, transaction)
+	}, func(r Repositories, entries *[]commandLogEntry) error {
 		// Под точным допуском OutputObserver сохраняет окончательный отказ актуального выхода, отзыв
 		// намерения, очистку и событие с ExecutionFence, сохраняя успешную квитанцию запуска.
 
@@ -1174,7 +1177,7 @@ func (s *Service) FailOutput(ctx context.Context, owner *OutputObserver, reason 
 		if err = stopOutput(ctx, r, session, o, false); err != nil {
 			return err
 		}
-		if err = cancelCommands(ctx, r, session.ID, o.ID, c.ID, false); err != nil {
+		if err = cancelCommands(ctx, r, entries, session, o, c.ID, false); err != nil {
 			return err
 		}
 		o.Record, err = revise(o.Record)

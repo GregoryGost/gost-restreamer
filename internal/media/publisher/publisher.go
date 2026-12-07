@@ -285,7 +285,11 @@ func Prepare(ctx context.Context, service *core.Service, owner *core.RuntimeLeas
 	// Полный снимок артефакта не удерживается после проверки точного исполнения.
 	options.Resolver = nil
 	if options.Logger != nil {
-		options.Logger = options.Logger.With("component", "publisher", "session_id", owner.SessionFence().SessionID, "execution", owner.ExecutionFence(), "destination_id", snapshot.Destination.ID, "endpoint", snapshot.Destination.Endpoint, "stream_key", snapshot.Destination.StreamKey)
+		// execution связывает журнал транспорта с точной командой запуска и выходом.
+		execution := owner.ExecutionFence()
+		options.Logger = options.Logger.With("component", "publisher", "session_id", execution.SessionID,
+			"command_id", execution.CommandID, "output_id", execution.OutputID, "execution", execution,
+			"destination_id", snapshot.Destination.ID, "endpoint", snapshot.Destination.Endpoint, "stream_key", snapshot.Destination.StreamKey)
 	}
 	// p содержит подготовленный Publisher с резервацией и ещё не открытой сетью.
 	p := &Publisher{options: options, router: router, target: target, reservation: reservation, execution: coreExecution{reservation}, done: make(chan struct{}), sealDone: make(chan struct{}), state: core.OutputStopped}

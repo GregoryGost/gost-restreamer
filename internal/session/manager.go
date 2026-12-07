@@ -169,7 +169,7 @@ func New(ctx context.Context, c Config) (*Manager, error) {
 	// Срок исполнения задаёт Manager; отмена конструктора после возврата не отзывает Session.
 	// lifetime задаёт независимый от вызова конструктора срок Manager; cancel прекращает этот срок
 	// при закрытии.
-	lifetime, cancel := context.WithCancel(context.Background())
+	lifetime, cancel := context.WithCancel(core.WithCommandLogger(context.Background(), c.Logger))
 	// m содержит созданный Manager с пустыми наборами локальных сессий и команд.
 	m := &Manager{config: c, dispatcher: dispatcher, ctx: lifetime, cancel: cancel, commands: map[core.ID]bool{}, sessions: map[core.ID]*sessionNode{}, wake: make(chan struct{}, 1), done: make(chan struct{}), admissionDone: make(chan struct{}), workerDone: make(chan struct{})}
 	go m.run()
@@ -376,7 +376,7 @@ func (m *Manager) sessionCommand(ctx context.Context, r core.SessionCommand, cal
 	}
 	defer m.admissions.Done()
 	// receipt содержит результат сохраняемой команды Session; err сообщает об отказе её принятия.
-	receipt, err := call(ctx, r)
+	receipt, err := call(core.WithCommandLogger(ctx, m.config.Logger), r)
 	m.signal()
 	return receipt, err
 }
@@ -408,7 +408,7 @@ func (m *Manager) outputCommand(ctx context.Context, r core.OutputCommand, call 
 	}
 	defer m.admissions.Done()
 	// receipt содержит результат сохраняемой команды выхода; err сообщает об отказе её принятия.
-	receipt, err := call(ctx, r)
+	receipt, err := call(core.WithCommandLogger(ctx, m.config.Logger), r)
 	m.signal()
 	return receipt, err
 }
@@ -453,7 +453,7 @@ func (m *Manager) Feed(session core.Session) (*media.Router, error) {
 // operationContext создаёт отдельный ограниченный срок операции, не наследующий отмену длительного
 // исполнения Manager.
 func (m *Manager) operationContext() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), m.config.OperationTimeout)
+	return context.WithTimeout(core.WithCommandLogger(context.Background(), m.config.Logger), m.config.OperationTimeout)
 }
 
 // log записывает ошибку вместе с именем операции и компонентом session. При отсутствии ошибки запись в
@@ -520,8 +520,8 @@ func (m *Manager) waitAdmissionRegistrations() {
 }
 
 // finishDispatch ждёт ранее допущенные обращения и завершает глобальный отзыв сессий до освобождения
-// диспетчера. После передачи допуска сигнализирует об окончании диспетчеризации, не подменяя этим
-// ожидание физических ресурсов.
+// диспетчера. Записи успешного отзыва выводятся после передачи допуска, пока вызывающий Close
+// ещё ждёт окончания диспетчеризации. Физические ресурсы присоединяются отдельно.
 func (m *Manager) finishDispatch() {
 	m.beginClose()
 	m.admissionWait.Do(func() {
@@ -536,18 +536,24 @@ func (m *Manager) finishDispatch() {
 		}()
 	})
 	<-m.admissionDone
+	// flushRevocation сохраняет записи успешного глобального прохода до освобождения диспетчера.
+	var flushRevocation func()
 	// Последний глобальный отзыв выполняется до передачи диспетчера следующему Manager.
 	for m.dispatcher.Valid() {
 		// ctx ограничивает очередной глобальный отзыв сессий; cancel освобождает отдельный срок
 		// операции.
 		ctx, cancel := m.operationContext()
+		// flush выводит переходы всего прохода, включая команду остановки любой из его страниц.
+		ctx, flush := core.DeferCommandLogs(ctx)
 		// err содержит результат глобального запроса остановки сессий перед передачей
 		// диспетчера.
 		err := m.revokeSessions(ctx)
 		cancel()
 		if err == nil {
+			flushRevocation = flush
 			break
 		}
+		flush()
 		m.log(err, "revoke_sessions")
 		if !retryPauseUnlessDispatcher(m.dispatcher, m.config.ReconcileInterval) {
 			break
@@ -572,6 +578,9 @@ func (m *Manager) finishDispatch() {
 		m.log(err, "dispatcher_release")
 		time.Sleep(m.config.ReconcileInterval)
 	}
+	if flushRevocation != nil {
+		flushRevocation()
+	}
 	close(m.done)
 }
 
@@ -594,6 +603,9 @@ func retryPauseUnlessDispatcher(d *core.RuntimeDispatcher, delay time.Duration) 
 func (m *Manager) reconcile() {
 	// ctx ограничивает проход сверки сроком Manager и OperationTimeout; cancel освобождает таймер.
 	ctx, cancel := context.WithTimeout(m.ctx, m.config.OperationTimeout)
+	// flush выводит подтверждённые переходы после всех шагов прохода с общим сроком.
+	ctx, flush := core.DeferCommandLogs(ctx)
+	defer flush()
 	defer cancel()
 	// page содержит страницу незавершённых квитанций; err сообщает об отказе её чтения.
 	page, err := m.config.Core.ListReceipts(ctx, core.PageRequest{Query: core.ListQuery{Limit: m.config.PageSize, PendingOnly: true}, Cursor: m.receiptCursor})
@@ -610,8 +622,16 @@ func (m *Manager) reconcile() {
 		m.dispatch(receipt)
 	}
 	m.retryRetirements(ctx)
-	m.reconcileCleanup(ctx)
-	m.log(m.config.Preparation.Reconcile(ctx), "preparation_reconcile")
+	// failures сохраняет неподтверждённые очистки для вывода после сверки подготовки.
+	failures := m.reconcileCleanup(ctx)
+	// err сохраняет результат сверки подготовки в пределах общего срока.
+	err = m.config.Preparation.Reconcile(ctx)
+	cancel()
+	m.log(err, "preparation_reconcile")
+	// failure содержит наблюдённый итог одного намерения до завершения прохода.
+	for _, failure := range failures {
+		m.logRuntimeCleanup(ctx, failure.intent, failure.level, failure.reason, failure.err)
+	}
 }
 
 // dispatch допускает обработку квитанции с учётом бюджетов команд и сессий; запуск выхода ждёт
@@ -695,7 +715,9 @@ func (m *Manager) dispatch(receipt core.CommandReceipt) {
 	}()
 }
 
-// issue сверяет неоднозначные результаты записи в БД до любого внешнего действия.
+// issue выдаёт попытку команды c и сверяет неоднозначные записи в БД до внешнего действия.
+// Если чтение подтверждает ISSUED после ошибки MarkIssued, запись журнала описывает
+// проверенную попытку. ctx ограничивает запись и повтор, а у контрольных чтений свой срок.
 func (m *Manager) issue(ctx context.Context, c core.CommandReceipt) (core.ExecutionFence, error) {
 	// f накапливает точную попытку команды, подтверждённую Claim и MarkIssued.
 	var f core.ExecutionFence
@@ -751,6 +773,9 @@ func (m *Manager) issue(ctx context.Context, c core.CommandReceipt) (core.Execut
 		current, e := m.config.Core.GetReceipt(check, c.ID)
 		stop()
 		if e == nil && receiptFence(current) == f && current.Status == core.CommandIssued {
+			if !errors.Is(err, core.ErrStale) {
+				core.LogCommandIssueCheck(ctx, current)
+			}
 			return f, nil
 		}
 		if e == nil && (receiptFence(current) != f || current.Status != core.CommandClaimed) {
@@ -775,9 +800,10 @@ func receiptFence(c core.CommandReceipt) core.ExecutionFence {
 }
 
 // complete сохраняет успех либо полную диагностику и доказанную публичную причину отказа команды.
-// ctx ограничивает запись, f фиксирует попытку; после ошибки независимое чтение подтверждает только
-// тот же терминальный результат, не подменяя чужой исход.
-func (m *Manager) complete(ctx context.Context, f core.ExecutionFence, success bool, failure error) error {
+// ctx ограничивает запись, c сохраняет исходную квитанцию, f фиксирует попытку. После ошибки
+// независимое чтение подтверждает только её терминальный результат. Журнал отличает
+// неподтверждённую запись от фактического результата той же попытки.
+func (m *Manager) complete(ctx context.Context, c core.CommandReceipt, f core.ExecutionFence, success bool, failure error) error {
 	// completion содержит сохраняемый успех либо полную причину отказа точной команды.
 	completion := core.Completion{Success: success}
 	if !success {
@@ -800,9 +826,17 @@ func (m *Manager) complete(ctx context.Context, f core.ExecutionFence, success b
 	// сохранённого результата.
 	current, readErr := m.config.Core.GetReceipt(check, f.CommandID)
 	if readErr == nil && receiptFence(current) == f && (success && current.Status == core.CommandSucceeded || !success && current.Status == core.CommandFailed) {
+		if !errors.Is(err, core.ErrStale) {
+			core.LogCommandCompletionCheck(ctx, current, nil)
+		}
 		return nil
 	}
-	return errors.Join(err, readErr)
+	err = errors.Join(err, readErr)
+	if c.ID != "" && (readErr != nil || receiptFence(current) == f && !current.Status.Terminal()) {
+		c.Attempt = f.Attempt
+		core.LogCommandCompletionCheck(ctx, c, err)
+	}
+	return err
 }
 
 // sameCommand сравнивает неизменяемую идентичность команды без её текущего статуса и номера попытки.
@@ -810,9 +844,10 @@ func sameCommand(a, b core.CommandReceipt) bool {
 	return a.ID == b.ID && a.RequestID == b.RequestID && a.Kind == b.Kind && a.SessionID == b.SessionID && a.Incarnation == b.Incarnation && a.Lifecycle == b.Lifecycle && a.OutputID == b.OutputID && a.OutputGeneration == b.OutputGeneration
 }
 
-// control продолжает выдачу, применение и завершение управляющей команды после временных ошибок. После
-// применения сохраняет результат в памяти, чтобы повтор записи не повторял внешний шаг; остановку
-// выхода завершает очистка.
+// control продолжает выдачу, применение и завершение управляющей команды c после временных ошибок.
+// После применения сохраняет результат в памяти, чтобы повтор записи не повторял внешний шаг.
+// Остановку выхода завершает очистка. Подтверждённые переходы выводятся после завершения
+// шагов с общим сроком текущей попытки.
 func (m *Manager) control(c core.CommandReceipt) {
 	// fence сохраняет точную выданную попытку продолжаемой управляющей команды.
 	var fence core.ExecutionFence
@@ -825,11 +860,14 @@ func (m *Manager) control(c core.CommandReceipt) {
 		// ctx ограничивает очередную попытку продолжения управляющей команды; cancel отменяет
 		// контекст ctx перед повтором или возвратом.
 		ctx, cancel := context.WithTimeout(m.ctx, m.config.OperationTimeout)
+		// flush выводит подтверждённые переходы после последнего шага под этим сроком.
+		ctx, flush := core.DeferCommandLogs(ctx)
 		// current содержит актуальную квитанцию; err сохраняет результаты её чтения, выдачи и
 		// завершения.
 		current, err := m.config.Core.GetReceipt(ctx, c.ID)
 		if err == nil && (!sameCommand(current, c) || current.Status.Terminal() || fence.CommandID != "" && receiptFence(current) != fence) {
 			cancel()
+			flush()
 			return
 		}
 		if err == nil && !applied {
@@ -848,16 +886,19 @@ func (m *Manager) control(c core.CommandReceipt) {
 			// Очистка сама завершает StopOutput/DetachOutput после физического присоединения.
 			if c.Kind == core.CommandStopOutput || c.Kind == core.CommandDetachOutput {
 				cancel()
+				flush()
 				return
 			}
-			err = m.complete(ctx, fence, failure == nil, failure)
+			err = m.complete(ctx, c, fence, failure == nil, failure)
 			if err == nil {
 				cancel()
+				flush()
 				return
 			}
 		}
 		cancel()
-		m.log(err, "continue_control")
+		flush()
+		m.logCommandError(ctx, c, fence, "continue_control", err)
 		// Один ограниченный работник сохраняет точный результат; внешний шаг не повторяется.
 		if !retryPause(m.ctx, m.config.ReconcileInterval) {
 			return
@@ -963,9 +1004,13 @@ func (m *Manager) Close(ctx context.Context) error {
 	return result
 }
 
-// stopForClose сохраняет идемпотентную команду остановки сессии и завершает её квитанцию, если та ещё
-// не терминальна.
+// stopForClose сохраняет идемпотентную команду остановки сессии id и завершает её квитанцию,
+// если та ещё не терминальна. При позднем запуске выводит переходы после всех шагов под ctx.
+// Во время глобального отзыва снимки выводит внешний владелец, когда закончит весь проход.
 func (m *Manager) stopForClose(ctx context.Context, id core.ID) error {
+	// flush выводит снимки одной остановки либо оставляет их владельцу глобального отзыва.
+	ctx, flush := core.DeferCommandLogs(ctx)
+	defer flush()
 	// receipt содержит идемпотентную квитанцию остановки при закрытии; err сообщает об отказе её
 	// записи.
 	receipt, err := m.config.Core.StopSession(ctx, core.SessionCommand{RequestID: "manager:close:" + string(id), SessionID: id})
@@ -976,7 +1021,7 @@ func (m *Manager) stopForClose(ctx context.Context, id core.ID) error {
 		// f содержит точную попытку остановки; e сохраняет результат её выдачи и завершения.
 		f, e := m.issue(ctx, receipt)
 		if e == nil {
-			e = m.complete(ctx, f, true, nil)
+			e = m.complete(ctx, receipt, f, true, nil)
 		}
 		return e
 	}

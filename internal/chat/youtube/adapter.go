@@ -38,7 +38,7 @@ var (
 type Adapter struct {
 	// limits задаёт объём ответов, число параллельных запросов и сетевые сроки.
 	limits core.ChatLimits
-	// logger принимает местную диагностику полученных сообщений, если он задан.
+	// logger принимает местную диагностику запросов и полученных сообщений, если он задан.
 	logger *slog.Logger
 	// httpClient выполняет конечные запросы к YouTube Data API.
 	httpClient *http.Client
@@ -57,13 +57,13 @@ type Adapter struct {
 }
 
 // New создаёт адаптер без upstream-запросов. Опциональный logger получает записи
-// о сообщениях чата. Некорректные limits и недоступный календарь тихоокеанского
+// об обращениях к YouTube и сообщениях чата. Некорректные limits и недоступный календарь тихоокеанского
 // времени отклоняются до запуска чтения.
 func New(limits core.ChatLimits, loggers ...*slog.Logger) (*Adapter, error) {
 	if limits.Validate() != nil || limits.UpstreamHTTPBytes >= math.MaxInt64 || len(loggers) > 1 {
 		return nil, core.ErrInvalid
 	}
-	// logger остаётся пустым, когда вызывающий не настроил диагностику сообщений.
+	// logger остаётся пустым, когда вызывающий не настроил диагностику адаптера.
 	var logger *slog.Logger
 	if len(loggers) == 1 {
 		logger = loggers[0]

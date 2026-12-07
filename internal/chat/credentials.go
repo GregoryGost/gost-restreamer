@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"log/slog"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/GregoryGost/gost-restreamer/internal/chat/diagnostic"
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 )
 
@@ -71,6 +73,8 @@ type CredentialOwner struct {
 	// refreshVK перевыпускает app-токен после проверки срока или квитанции отклонённого набора.
 	// Manager задаёт функцию до передачи владельца читателям.
 	refreshVK CredentialRefreshFunc
+	// logger принимает результаты проверки и подтверждения записи после освобождения допуска аккаунта.
+	logger *slog.Logger
 	// maxAccounts ограничивает все слоты, включая ожидающие сверки или подтверждённой замены.
 	maxAccounts int
 	// maxOperations ограничивает все выполняемые и ожидающие вызовы по наибольшему применимому бюджету чатов.
@@ -154,6 +158,13 @@ func (o *CredentialOwner) credentials(ctx context.Context, id core.ID, checkReco
 		return core.ChatCredentials{}, err
 	}
 	defer finish()
+	// flush выводит сетевой обмен после CAS и возврата допуска аккаунта. При обнаружении вывод ждёт также результат поиска.
+	ctx, flush := diagnostic.Stage(ctx)
+	defer flush()
+	// report хранит результаты обмена и сверки этой операции до освобождения допуска lane.
+	var report credentialRefreshDiagnostic
+	// Функция пишет итог после возврата допуска аккаунта, включая отложенную сверку квитанции.
+	defer func() { report.log(ctx, o.logger, id) }()
 	if err = lane.enter(ctx); err != nil {
 		return core.ChatCredentials{}, err
 	}
@@ -164,11 +175,15 @@ func (o *CredentialOwner) credentials(ctx context.Context, id core.ID, checkReco
 	if err != nil {
 		return core.ChatCredentials{}, err
 	}
+	if recovered {
+		report.provider = current.Credentials.Provider
+		report.reconciled = current.Credentials.CredentialWriteID
+	}
 	if lane.spent.revision != 0 {
 		return core.ChatCredentials{}, ErrCredentialRefreshConsumed
 	}
 	if current.Credentials.Provider == core.ChatVKVideoLive && o.refreshVK != nil {
-		return o.currentVKVideoLiveCredentials(ctx, lane, current.Credentials, rejected)
+		return o.currentVKVideoLiveCredentials(ctx, lane, current.Credentials, rejected, &report)
 	}
 	if rejected != nil {
 		return core.ChatCredentials{}, core.ErrNotReady
@@ -176,13 +191,14 @@ func (o *CredentialOwner) credentials(ctx context.Context, id core.ID, checkReco
 	if recovered && !checkRecovered || o.refresh == nil {
 		return current.Credentials, nil
 	}
-	return o.refreshCredentials(ctx, lane, current.Credentials, o.refresh)
+	return o.refreshCredentials(ctx, lane, current.Credentials, o.refresh, &report)
 }
 
 // currentVKVideoLiveCredentials проверяет срок после сверки. Более свежий пригодный набор
 // используется без обмена, а совпавшая отклонённая квитанция допускает один принудительный CAS.
 // Если новый токен истёк во время сверки записи CAS, следующая попытка обработает его обычным путём.
-func (o *CredentialOwner) currentVKVideoLiveCredentials(ctx context.Context, lane *credentialLane, current core.ChatCredentials, rejected *core.ChatCredentials) (core.ChatCredentials, error) {
+// report принимает исходы обмена и записи для журналирования после освобождения lane.
+func (o *CredentialOwner) currentVKVideoLiveCredentials(ctx context.Context, lane *credentialLane, current core.ChatCredentials, rejected *core.ChatCredentials, report *credentialRefreshDiagnostic) (core.ChatCredentials, error) {
 	if ctx.Err() != nil {
 		return core.ChatCredentials{}, ctx.Err()
 	}
@@ -195,7 +211,7 @@ func (o *CredentialOwner) currentVKVideoLiveCredentials(ctx context.Context, lan
 		return current, nil
 	}
 	// updated содержит подтверждённый результат единственного обмена и CAS. err сообщает причину отказа.
-	updated, err := o.refreshCredentials(ctx, lane, current, o.refreshVK)
+	updated, err := o.refreshCredentials(ctx, lane, current, o.refreshVK, report)
 	if err != nil {
 		return core.ChatCredentials{}, err
 	}
@@ -415,7 +431,8 @@ func copyCredentialBundle(bundle core.ChatCredentialBundle) core.ChatCredentialB
 
 // refreshCredentials вызывает exchange под допуском аккаунта и выполняет не более одного credential CAS.
 // Возможное потребление прежнего токена отмечается до проверки результата и записи.
-func (o *CredentialOwner) refreshCredentials(ctx context.Context, lane *credentialLane, current core.ChatCredentials, exchange CredentialRefreshFunc) (core.ChatCredentials, error) {
+// report отдельно сохраняет исход exchange и подтверждение CAS до освобождения lane.
+func (o *CredentialOwner) refreshCredentials(ctx context.Context, lane *credentialLane, current core.ChatCredentials, exchange CredentialRefreshFunc, report *credentialRefreshDiagnostic) (core.ChatCredentials, error) {
 	// err сообщает об отмене, которая успела наступить после получения серверного снимка.
 	if err := ctx.Err(); err != nil {
 		return core.ChatCredentials{}, err
@@ -425,6 +442,12 @@ func (o *CredentialOwner) refreshCredentials(ctx context.Context, lane *credenti
 	input.Bundle = copyCredentialBundle(current.Bundle)
 	// refresh описывает новый набор и судьбу старого токена, err сообщает результат обмена.
 	refresh, err := exchange(ctx, input)
+	if current.Provider == core.ChatTwitch || current.Provider == core.ChatVKVideoLive {
+		report.provider = current.Provider
+		report.checked = true
+		report.exchanged = refresh.Bundle != nil || refresh.PreviousMayBeConsumed
+		report.checkErr = err
+	}
 	if refresh.PreviousMayBeConsumed {
 		lane.spent = credentialReceipt{revision: current.CredentialRevision, writeID: current.CredentialWriteID}
 	}
@@ -441,6 +464,7 @@ func (o *CredentialOwner) refreshCredentials(ctx context.Context, lane *credenti
 		return current, nil
 	}
 	if refresh.Bundle.Validate(current.Provider) != nil {
+		report.checkErr = core.ErrInvalid
 		return core.ChatCredentials{}, core.ErrInvalid
 	}
 
@@ -449,6 +473,7 @@ func (o *CredentialOwner) refreshCredentials(ctx context.Context, lane *credenti
 	// result содержит ожидаемую запись, writeErr сообщает итог credential CAS, включая возможный COMMIT.
 	result, writeErr := o.store.RefreshChatCredentials(ctx, current.AccountID, current.Provider, copyCredentialBundle(*refresh.Bundle), writeID, current.CredentialRevision)
 	result, writeErr = o.confirmCredentialWrite(ctx, current.AccountID, lane, pendingCredentialWrite{result: result}, writeErr)
+	report.writeID, report.writeErr = writeID, writeErr
 	return result.Credentials, writeErr
 }
 

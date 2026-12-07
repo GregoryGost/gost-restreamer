@@ -1,13 +1,18 @@
 package session
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"reflect"
 	"testing"
 
 	"github.com/GregoryGost/gost-restreamer/internal/core"
+	"github.com/GregoryGost/gost-restreamer/internal/monitoring/logging"
 	"github.com/GregoryGost/gost-restreamer/internal/storage"
 )
 
@@ -16,7 +21,7 @@ import (
 type reasonRetirementStore struct {
 	// Store сохраняет реальный транзакционный механизм и исходные данные фикстуры.
 	*storage.Store
-	// rejectWrite отменяет запись до любых изменений.
+	// rejectWrite вызывает откат после успешной записи перехода внутри транзакции.
 	rejectWrite bool
 	// rejectRead скрывает исход после ошибки записи.
 	rejectRead bool
@@ -24,13 +29,20 @@ type reasonRetirementStore struct {
 	ambiguousCommit bool
 }
 
-// Write выполняет callback в настоящей транзакции либо создаёт управляемый отказ её подтверждения.
+// Write выполняет callback в настоящей транзакции и подставляет отказ до или после COMMIT.
 func (s *reasonRetirementStore) Write(ctx context.Context, callback func(core.Repositories) error) error {
-	if s.rejectWrite {
-		return core.ErrBusy
-	}
-	// err сохраняет настоящий отказ SQLite; искусственная ошибка возможна только после успешного commit.
-	if err := s.Store.Write(ctx, callback); err != nil {
+	// err содержит результат транзакции, включая управляемый откат после записи перехода.
+	if err := s.Store.Write(ctx, func(r core.Repositories) error {
+		// Разрешает запись внутри транзакции, затем при необходимости запрещает её фиксацию.
+		// err сохраняет настоящий отказ callback, если переход не был записан.
+		if err := callback(r); err != nil {
+			return err
+		}
+		if s.rejectWrite {
+			return core.ErrBusy
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	if s.ambiguousCommit {
@@ -107,8 +119,22 @@ func TestRetirementKeepsOriginalReasonUntilCompletionIsConfirmed(t *testing.T) {
 			if err := fixture.manager.Close(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			// ctx задаёт контекст последовательных операций после присоединения диспетчера.
-			ctx := context.Background()
+			// output накапливает JSON ручного выполнения без фонового диспетчера.
+			var output bytes.Buffer
+			// sink предоставляет действующий журнал, err сообщает об отказе его создания.
+			sink, err := logging.New(logging.Config{Level: slog.LevelInfo}, &output, &output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				// Проверяет результат вывода после завершения последовательных вызовов.
+				// err сообщает об отказе закрытия журнала.
+				if err := sink.Close(context.Background()); err != nil {
+					t.Error(err)
+				}
+			})
+			// ctx подключает журнал к последовательным операциям после присоединения диспетчера.
+			ctx := core.WithCommandLogger(context.Background(), sink.Logger())
 			// accepted содержит новую команду без физического выполнения; err сообщает об отказе принятия.
 			accepted, err := fixture.service.StartSession(ctx, core.StartSessionRequest{RequestID: "startup-retirement", StreamID: fixture.stream.ID})
 			if err != nil {
@@ -132,6 +158,7 @@ func TestRetirementKeepsOriginalReasonUntilCompletionIsConfirmed(t *testing.T) {
 			// manager не запускает workers и используется только для контролируемого retirement.
 			manager := &Manager{config: fixture.config, sessions: make(map[core.ID]*sessionNode), wake: make(chan struct{}, 1)}
 			manager.config.Core = service
+			manager.config.Logger = sink.Logger()
 			// reason и cause сохраняют доказанную границу запуска и полную закрытую диагностику.
 			reason := core.FailureReason{Code: core.FailureSessionStartFailed, Context: core.FailureContext{SessionID: accepted.SessionID, CommandID: accepted.ID}}
 			cause := core.WithFailureReason(errors.New("synthetic-native-start-failure"), reason)
@@ -140,6 +167,13 @@ func TestRetirementKeepsOriginalReasonUntilCompletionIsConfirmed(t *testing.T) {
 			manager.sessions[node.id] = node
 			err = node.retireExecution(ctx)
 			if !scenario.committed {
+				// unconfirmed содержит диагностику до возможности повторной записи.
+				unconfirmed := sessionReceiptDiagnostics(t, &output, accepted)
+				if len(unconfirmed) != 1 || unconfirmed[0]["outcome"] != "completion_unconfirmed" ||
+					unconfirmed[0]["reason"] == nil || unconfirmed[0]["error"] == nil ||
+					unconfirmed[0]["command_status"] != nil || unconfirmed[0]["attempt"] != float64(fence.Attempt) {
+					t.Fatalf("откат получил терминальный или неподтверждённый без причины исход: %v", unconfirmed)
+				}
 				if err == nil || !node.retirementNeeded || node.retirementFailure != cause || manager.sessions[node.id] != node {
 					t.Fatal("неподтверждённый результат потерял продолжение", err, node.retirementNeeded)
 				}
@@ -160,7 +194,45 @@ func TestRetirementKeepsOriginalReasonUntilCompletionIsConfirmed(t *testing.T) {
 			if err != nil || completed.Status != core.CommandFailed || completed.Failure != cause.Error() || !reflect.DeepEqual(completed.FailureReason, &reason) || node.retirementNeeded || manager.sessions[node.id] != nil {
 				t.Fatal("retirement потерял исходную причину", completed, err)
 			}
+			// terminal относится к одной подтверждённой записи после возврата SQLite или контрольного чтения.
+			terminal := sessionReceiptDiagnostics(t, &output, accepted)
+			// wantOutcome различает подтверждение неоднозначного commit и нормальное сохранение отказа.
+			wantOutcome := "failed"
+			if scenario.committed {
+				wantOutcome = "completion_confirmed"
+			}
+			if len(terminal) != 1 || terminal[0]["outcome"] != wantOutcome || terminal[0]["command_status"] != string(completed.Status) ||
+				terminal[0]["reason"] != string(reason.Code) || terminal[0]["error"] != cause.Error() ||
+				terminal[0]["attempt"] != float64(fence.Attempt) {
+				t.Fatalf("подтверждённая попытка потеряла исходную причину: %v", terminal)
+			}
 		})
+	}
+}
+
+// sessionReceiptDiagnostics читает новые записи output, проверяет связь с accepted и
+// возвращает только подтверждённые или проверяемые переходы исходной команды.
+func sessionReceiptDiagnostics(t *testing.T, output *bytes.Buffer, accepted core.CommandReceipt) []map[string]any {
+	t.Helper()
+	// decoder разбирает ранее записанные строки и потребляет их для поэтапной проверки.
+	decoder := json.NewDecoder(output)
+	// records содержит накопленные переходы исходной квитанции.
+	var records []map[string]any
+	for {
+		// record принимает одно событие реального JSON-обработчика.
+		var record map[string]any
+		// err различает конец вывода и нарушение формата JSON.
+		if err := decoder.Decode(&record); errors.Is(err, io.EOF) {
+			return records
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if record["msg"] == "session_command" && record["command_id"] == string(accepted.ID) {
+			if record["request_id"] != accepted.RequestID || record["session_id"] != string(accepted.SessionID) {
+				t.Fatalf("событие потеряло идентичность команды: %v", record)
+			}
+			records = append(records, record)
+		}
 	}
 }
 

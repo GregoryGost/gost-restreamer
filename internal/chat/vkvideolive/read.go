@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/GregoryGost/gost-restreamer/internal/chat/diagnostic"
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 )
 
@@ -42,8 +44,15 @@ func (a *Adapter) Read(ctx context.Context, req core.ChatReadRequest, sink core.
 	if !validCredentials(req.Credentials, req.Key.AccountID) {
 		return finishRead(ctx, req.Token, sink, readFailure{state: core.ChatAuthRequired, reason: core.ChatReasonCredentials}, false)
 	}
+	if a.logger != nil {
+		ctx = diagnostic.With(ctx, slog.String("stream_id", string(req.StreamID)), slog.String("session_id", string(req.Key.Session.SessionID)),
+			slog.String("account_id", string(req.Key.AccountID)), slog.String("channel_id", req.Key.ChannelID))
+	}
+	// opening сохраняет наблюдения от получения свежего токена до ACK, flush выводит их после запуска CONNECTED или отказа.
+	opening, flush := diagnostic.Stage(ctx)
+	defer flush()
 	// token содержит новое полномочие соединения. failure и err различают исход площадки и отзыв попытки.
-	token, failure, err := a.socketToken(ctx, req)
+	token, failure, err := a.socketToken(opening, req)
 	if err != nil {
 		return err
 	}
@@ -51,7 +60,7 @@ func (a *Adapter) Read(ctx context.Context, req core.ChatReadRequest, sink core.
 		return finishRead(ctx, req.Token, sink, failure, false)
 	}
 	// subscribed отмечает протокольный ACK независимо от времени публикации CONNECTED.
-	failure, subscribed, err := a.readSocket(ctx, req, sink, token)
+	failure, subscribed, err := a.readSocket(ctx, opening, req, sink, token, flush)
 	if err != nil {
 		return err
 	}
@@ -152,7 +161,7 @@ func (a *Adapter) requestSocketToken(ctx context.Context, req core.ChatReadReque
 		defer release()
 	}
 	// result содержит ответ DevAPI, err отличает неполное тело или отмену.
-	result, err := a.bearerGET(ctx, "/v1/websocket/token", "", appToken)
+	result, err := a.bearerGET(ctx, "devapi.websocket.token", "/v1/websocket/token", "", appToken)
 	if result.status != http.StatusOK || err != nil {
 		return "", a.httpFailure(result, false), result.status == http.StatusUnauthorized
 	}
@@ -163,6 +172,7 @@ func (a *Adapter) requestSocketToken(ctx context.Context, req core.ChatReadReque
 	}]
 	if json.Unmarshal(result.body, &envelope) != nil || envelope.Data == nil || len(envelope.Error) != 0 ||
 		!validRequiredText(envelope.Data.Token, core.ChatCredentialBytes) {
+		a.logDevAPIResponseFailure(ctx, "devapi.websocket.token", "missing_or_invalid_connection_token")
 		return "", readFailure{state: core.ChatRetrying, reason: core.ChatReasonNetwork}, false
 	}
 	return envelope.Data.Token, readFailure{}, false

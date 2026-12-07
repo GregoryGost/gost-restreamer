@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/GregoryGost/gost-restreamer/internal/chat/diagnostic"
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 )
 
@@ -75,6 +76,9 @@ func (a *Adapter) ValidateAPIKey(ctx context.Context, key string) (core.ChatReas
 	if !validAPIKey(key) || bundle.ValidateLimit(core.ChatYouTube, a.limits.CredentialBytes) != nil {
 		return core.ChatReasonCredentials, nil
 	}
+	// flush выводит результат проверки только после сверки ответа videos.list.
+	ctx, flush := diagnostic.Stage(ctx)
+	defer flush()
 	// page содержит выдачу проверки, которой нужны только возвращённые ID.
 	var page restPage[videoItem]
 	// failure сообщает безопасную причину, err — отмену вызывающего контекста.
@@ -99,6 +103,9 @@ func (a *Adapter) Discover(ctx context.Context, source core.ChatSource, credenti
 	if err != nil || failure.reason != core.ChatReasonNone {
 		return failure.discovery(), err
 	}
+	// flush выводит все наблюдения поиска после последнего запроса и разбора вариантов.
+	ctx, flush := diagnostic.Stage(ctx)
+	defer flush()
 	// key берётся из уже проверенного набора для данного аккаунта.
 	key := credentials.Bundle.YouTube.APIKey
 	// ids содержит полный список уникальных ID поиска. failure и err отражают отказ всего прохода.
@@ -157,6 +164,7 @@ func (a *Adapter) Discover(ctx context.Context, source core.ChatSource, credenti
 	}
 
 	if len(result) == 0 {
+		// ChatDiscovery передаёт Manager срок нового прохода с учётом местного темпа поиска.
 		return core.ChatDiscovery{State: core.ChatDiscovering, Reason: core.ChatReasonNoBroadcast, RetryAfter: a.quota.searchDelay(a.now())}, nil
 	}
 	return broadcastDiscovery(result), nil
@@ -174,6 +182,9 @@ func (a *Adapter) DiscoverBroadcast(ctx context.Context, source core.ChatSource,
 	if !validVideoID(videoID) {
 		return restFailure{reason: core.ChatReasonConfiguration}.discovery(), nil
 	}
+	// flush выводит наблюдения после проверки сведений выбранного эфира.
+	ctx, flush := diagnostic.Stage(ctx)
+	defer flush()
 	// records ограничен одним запрошенным видео, failure сообщает отказ, err — отмену контекста.
 	records, failure, err := a.loadVideos(ctx, credentials.Bundle.YouTube.APIKey, []string{videoID})
 	if err != nil || failure.reason != core.ChatReasonNone {
@@ -220,6 +231,7 @@ func checkDiscoveryInput(ctx context.Context, source core.ChatSource, credential
 func (a *Adapter) searchVideos(ctx context.Context, key, channelID string) ([]string, restFailure, error) {
 	// retry содержит срок до возможного допуска следующего полного прохода.
 	if retry := a.quota.beginSearch(a.now(), a.limits.ReconnectMinBackoff); retry > 0 {
+		a.logLocalQuota(ctx, restSearch, retry)
 		return nil, restFailure{reason: core.ChatReasonQuota, retryAfter: retry}, nil
 	}
 	defer a.quota.finishSearch()
@@ -324,7 +336,7 @@ func (a *Adapter) loadVideos(ctx context.Context, key string, ids []string) (map
 // incompleteSearch сообщает о незавершённом поиске с учётом срока следующего
 // допустимого прохода. Постоянный отказ всё равно останавливает этот источник.
 func (a *Adapter) incompleteSearch(failure restFailure) core.ChatDiscovery {
-	// result содержит классифицированный отказ и минимальную задержку провайдера.
+	// result содержит классифицированный отказ и минимум расписания, включая местный темп и квоту.
 	result := failure.discovery()
 	if result.State == core.ChatRetrying {
 		result.RetryAfter = max(result.RetryAfter, a.quota.searchDelay(a.now()))

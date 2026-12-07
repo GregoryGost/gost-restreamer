@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"sync"
@@ -36,6 +37,8 @@ type Config struct {
 	Probe ProbeLimits
 	// ProcessRegistry при наличии создаёт журналируемые области и процессы подготовки.
 	ProcessRegistry *processowner.Registry
+	// Logger передаёт итоги подготовки в локальный журнал приложения, если задан.
+	Logger *slog.Logger
 	// ReconcileLimit ограничивает число записей в странице сверки и очистки.
 	ReconcileLimit int
 }
@@ -286,9 +289,18 @@ func (m *Manager) Rebuild(ctx context.Context, request core.PreparationRequest) 
 	return m.enqueue(ctx, request, nil)
 }
 
-// Резервирует поколение до чтения reader и запускает задание с собственным сроком; после успешного
-// принятия менеджер владеет reader. Неоднозначное резервирование сверяется по идентичности поколения.
-func (m *Manager) enqueue(ctx context.Context, request core.PreparationRequest, reader io.ReadCloser) (*Job, error) {
+// enqueue резервирует поколение до чтения reader и запускает задание с собственным сроком.
+// После принятия менеджер владеет reader. Неоднозначное резервирование сверяется по
+// идентичности поколения, а отказ retErr передаётся журналу после снятия блокировки.
+func (m *Manager) enqueue(ctx context.Context, request core.PreparationRequest, reader io.ReadCloser) (_ *Job, retErr error) {
+	if m.config.Logger != nil {
+		defer func() {
+			// Записывает только отказ допуска. Принятое поколение получит запись в своей горутине.
+			if retErr != nil {
+				m.logPreparationAdmission(ctx, request, retErr)
+			}
+		}()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -383,11 +395,26 @@ func (r *ownedReader) Close() error {
 	return r.err
 }
 
-// Захватывает слот подготовки, подтверждает выдачу и владельца до внешних действий, публикует полный
-// комплект и отдельно подтверждает физическую очистку. Незавершённая область сохраняется для повторной
-// сверки.
+// execute обрабатывает принятое поколение g и принадлежащее заданию j тело загрузки.
+// Публикует полный комплект, отдельно подтверждает физическую очистку и сохраняет
+// незавершённую область для повторной сверки. Журнал получает итог после очистки.
 func (m *Manager) execute(ctx context.Context, g core.FallbackGeneration, reader io.ReadCloser, j *Job) (result Result) {
 	result.Generation = g
+	// startedAt охватывает ожидание допуска, выполнение и завершающее освобождение ресурсов.
+	startedAt := time.Now()
+	// stage определяет основной этап, на котором завершилось задание.
+	stage := "admission"
+	// operation отличает загрузку от повторной подготовки исходника сохранённого поколения.
+	operation := preparationOperation(g.RebuildFromGenerationID != "")
+	// attempt содержит номер только подтверждённого захвата до возможного отказа выдачи или запуска.
+	var attempt uint64
+	if m.config.Logger != nil {
+		defer func() {
+			// Пишет начало и итог после завершения подготовки и отложенной очистки. Прямой вывод
+			// не расходует срок работы задания до захвата слота или публикации.
+			m.logPreparationResult(ctx, operation, stage, startedAt, attempt, result)
+		}()
+	}
 	// fence содержит текущую точную идентичность попытки подготовки для доменных действий и очистки.
 	fence := core.PreparationFenceFor(g)
 	// owner принимает привязанного владельца допуска подготовки.
@@ -405,6 +432,9 @@ func (m *Manager) execute(ctx context.Context, g core.FallbackGeneration, reader
 		// Завершает загрузку, отзывает допуск и область подготовки и подтверждает очистку только после
 		// проверки физического завершения; ошибки присоединяет к результату, а незакрытую область сохраняет
 		// для повтора.
+		if result.Err == nil {
+			stage = "cleanup"
+		}
 
 		if reader != nil {
 			result.Err = errors.Join(result.Err, reader.Close())
@@ -490,6 +520,7 @@ func (m *Manager) execute(ctx context.Context, g core.FallbackGeneration, reader
 			fence = claimed
 		}
 		if err == nil {
+			attempt = claimed.Attempt
 			break
 		}
 		if !errors.Is(err, core.ErrBusy) {
@@ -507,6 +538,7 @@ func (m *Manager) execute(ctx context.Context, g core.FallbackGeneration, reader
 		case <-timer.C:
 		}
 	}
+	stage = "issue"
 	// err сообщает об отказе фиксации выдачи подготовки до внешних действий.
 	if err := m.service.MarkPreparationIssued(ctx, fence); err != nil {
 		// Неоднозначная запись проверяется по идентичности до любого внешнего действия.
@@ -522,6 +554,7 @@ func (m *Manager) execute(ctx context.Context, g core.FallbackGeneration, reader
 			return result
 		}
 	}
+	stage = "bind_owner"
 	// err принимает ошибки привязки владельца, регистрации области, подготовки и публикации.
 	var err error
 	owner, err = m.service.BindPreparationOwner(ctx, fence)
@@ -567,6 +600,7 @@ func (m *Manager) execute(ctx context.Context, g core.FallbackGeneration, reader
 	// наличии реестра.
 	tools := m.tools
 	if m.config.ProcessRegistry != nil {
+		stage = "process_scope"
 		// key содержит JSON точного владельца области подготовки. keyErr сообщает об отказе
 		// кодирования идентичности.
 		key, keyErr := json.Marshal(preparationScopeOwner{1, "preparation", fence})
@@ -591,12 +625,14 @@ func (m *Manager) execute(ctx context.Context, g core.FallbackGeneration, reader
 		probe := Prober{Binary: m.config.FFprobe, Runner: runner, Limits: m.config.Probe}
 		tools = Tools{Builder: ProductionBuilder(m.config.FFmpeg), Inspector: probe, Runner: runner, NormalizeForProfile: probe.NormalizePreparedForProfile, NormalizeForSource: probe.NormalizePreparedForSource, VerifyLoopDuration: probe.VerifyLoopDuration}
 	}
+	stage = "prepare_files"
 	// publication содержит проверенный исходник и полный комплект подготовленных вариантов.
 	publication, err := m.prepare(work, g, reader, tools, j)
 	if err != nil {
 		result.Err = err
 		return result
 	}
+	stage = "publish"
 	// published содержит поколение после успешной атомарной публикации комплекта.
 	published, err := m.service.PublishPreparation(work, fence, publication)
 	result.Err = err

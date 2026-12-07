@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/GregoryGost/gost-restreamer/internal/chat/diagnostic"
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 )
 
@@ -36,7 +37,7 @@ const (
 type Adapter struct {
 	// limits задаёт верхние границы времени и размера ответа для сетевых операций.
 	limits core.ChatLimits
-	// logger принимает местную диагностику полученных сообщений, если он задан.
+	// logger принимает местную диагностику запросов, соединений и полученных сообщений.
 	logger *slog.Logger
 	// httpClient выполняет конечные запросы и начальное HTTP-рукопожатие WebSocket.
 	httpClient *http.Client
@@ -53,13 +54,13 @@ type Adapter struct {
 }
 
 // New проверяет limits и создаёт адаптер с фиксированными адресами Twitch и необязательным
-// журналом сообщений, переданным в loggers. Клиент ограничивает заголовки и завершает
+// журналом, переданным в loggers. Клиент ограничивает заголовки и завершает
 // конечные запросы без перенаправлений или повторного использования соединения.
 func New(limits core.ChatLimits, loggers ...*slog.Logger) (*Adapter, error) {
 	if limits.Validate() != nil || limits.UpstreamHTTPBytes >= math.MaxInt64 || len(loggers) > 1 {
 		return nil, core.ErrInvalid
 	}
-	// logger остаётся пустым, когда вызывающий не настроил диагностику сообщений.
+	// logger остаётся пустым, когда вызывающий не настроил диагностику адаптера.
 	var logger *slog.Logger
 	if len(loggers) == 1 {
 		logger = loggers[0]
@@ -94,12 +95,26 @@ func New(limits core.ChatLimits, loggers ...*slog.Logger) (*Adapter, error) {
 // Provider возвращает платформу, по которой Manager регистрирует адаптер.
 func (a *Adapter) Provider() core.ChatProvider { return core.ChatTwitch }
 
+// restDiagnostic связывает запрос OAuth или Helix с его операцией в журнале.
+type restDiagnostic struct {
+	// operation отличает запросы к одному адресу, например опрос Device Code и обмен refresh token.
+	operation string
+	// body содержит байты, уже подготовленные для передачи транспорту.
+	body []byte
+	// receiptOnly показывает, что HTTP-ответ ещё предстоит проверить как подтверждение подписки.
+	receiptOnly bool
+	// capture передаёт наблюдение вызывающему, когда набор полей зависит от разбора результата.
+	capture *diagnostic.HTTPExchange
+}
+
 // do выполняет один конечный запрос req к OAuth или Helix и закрывает тело ответа.
 // Статус и заголовки доступны после получения ответа, даже если тело прочитано
 // не полностью. Отмена вызывающего возвращается как ошибка контекста. Сбой
 // транспорта и непригодное тело возвращают ErrNotReady. Таймаут транспорта
 // дополнительно различим как DeadlineExceeded для увеличения интервала опроса.
-func (a *Adapter) do(req *http.Request) (int, http.Header, []byte, error) {
+// observation задаёт операцию и готовое тело прикладного запроса для DEBUG.
+// При capture вызывающий получает снимок после закрытия ответа и сам выбирает поля записи.
+func (a *Adapter) do(req *http.Request, observation ...restDiagnostic) (int, http.Header, []byte, error) {
 	if req == nil || !a.allowedRESTRequest(req) {
 		return 0, nil, nil, core.ErrInvalid
 	}
@@ -115,9 +130,26 @@ func (a *Adapter) do(req *http.Request) (int, http.Header, []byte, error) {
 	// client сохраняет проверку перенаправлений и с транспортом, подменённым в тесте.
 	client := *a.httpClient
 	client.CheckRedirect = refuseRedirect
+	// exchange накапливает заголовки, уже прочитанное тело и исходную ошибку только для местного журнала.
+	var exchange diagnostic.HTTPExchange
+	if len(observation) != 0 && a.logger != nil && a.logger.Enabled(ctx, slog.LevelDebug) {
+		// started измеряет фактическое обращение вместе с чтением и закрытием ответа.
+		started := time.Now()
+		exchange.Request, exchange.RequestBody = req, observation[0].body
+		// Отложенная функция получает фактический сетевой исход по любому пути возврата.
+		defer func() {
+			exchange.Elapsed = time.Since(started)
+			if observation[0].capture != nil {
+				*observation[0].capture = exchange
+			} else {
+				diagnostic.HTTP(ctx, a.logger, a.Provider(), observation[0].operation, exchange)
+			}
+		}()
+	}
 	// response содержит статус и открытое тело Twitch, err остаётся внутри
 	// адаптера, поскольку транспортная ошибка может содержать данные запроса.
 	response, err := client.Do(req.WithContext(requestCtx))
+	exchange.Response, exchange.Err = response, err
 	if err != nil {
 		return 0, nil, nil, restTransportError(ctx, requestCtx, err)
 	}
@@ -130,10 +162,20 @@ func (a *Adapter) do(req *http.Request) (int, http.Header, []byte, error) {
 	// body содержит прочитанные байты, err сообщает, удалось ли дочитать ответ.
 	body, err := io.ReadAll(io.LimitReader(response.Body, maximum+1))
 	if err != nil || requestCtx.Err() != nil {
+		exchange.Err = errors.Join(err, requestCtx.Err())
 		return response.StatusCode, response.Header, nil, restTransportError(ctx, requestCtx, err)
 	}
-	if int64(len(body)) > maximum || !utf8.Valid(body) {
+	if int64(len(body)) > maximum {
+		exchange.Err = errors.New("response exceeds the HTTP body limit")
 		return response.StatusCode, response.Header, nil, core.ErrNotReady
+	}
+	exchange.ResponseBody = body
+	if !utf8.Valid(body) {
+		exchange.Err = errors.New("response is not valid UTF-8")
+		return response.StatusCode, response.Header, nil, core.ErrNotReady
+	}
+	if response.StatusCode == http.StatusAccepted && len(observation) != 0 && observation[0].receiptOnly {
+		exchange.Result = "accepted"
 	}
 	return response.StatusCode, response.Header, body, nil
 }

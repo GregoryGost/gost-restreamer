@@ -5,14 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"math"
 	"net/http"
 	"time"
 	"unicode/utf8"
 
+	"github.com/GregoryGost/gost-restreamer/internal/chat/diagnostic"
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 )
 
 const (
@@ -105,26 +106,38 @@ type socketSession struct {
 	idleTimeout time.Duration
 	// pong определяет необходимость ответа на пустое сообщение Centrifugo.
 	pong bool
+	// commandAt отмечает момент отправки команды для журнала. Нулевое время отключает запись.
+	commandAt time.Time
+	// sentCommand содержит параметры команды, для которой ожидается ответ.
+	sentCommand command
 }
 
 // readSocket открывает WebSocket по свежему token и владеет им до выхода.
 // Сообщения идут в sink в порядке строк, включая публикации в кадре с ACK.
 // Ожидание CONNECTED выполняется отдельно и при отказе отменяет чтение.
+// observed связывает Upgrade и ACK с получением токена. flush выводит их после
+// запуска CONNECTED, а при отказе снимок выводит вызывающий после освобождения сокета.
 // Перед возвратом отменяет управляющий вызов и дожидается его выхода.
-func (a *Adapter) readSocket(ctx context.Context, req core.ChatReadRequest, sink core.ChatAdapterSink, token string) (readFailure, bool, error) {
+func (a *Adapter) readSocket(ctx, observed context.Context, req core.ChatReadRequest, sink core.ChatAdapterSink, token string, flush func()) (readFailure, bool, error) {
 	// attempt и cancel принадлежат сокету и управляющему вызову.
 	attempt, cancel := context.WithCancel(ctx)
 	// opening ограничивает Upgrade и оба подтверждения одним сроком. stopOpening снимает таймер.
 	opening, stopOpening := context.WithTimeout(attempt, a.limits.ConnectTimeout)
 	defer stopOpening()
+	opening = diagnostic.ContinueStage(opening, observed)
 	// client сохраняет запрет перенаправлений для исходного Upgrade.
 	client := *a.httpClient
 	client.CheckRedirect = refuseRedirect
+	// headers содержит Origin, который адаптер добавляет к запросу WebSocket.
+	headers := http.Header{"Origin": {socketOrigin}}
+	// started отмечает начало Upgrade отдельно от подтверждений Centrifugo.
+	started := time.Now()
 	// conn передаёт владение сокетом. response содержит статус HTTP при отклонении, err сообщает об отказе Upgrade.
 	conn, response, err := websocket.Dial(opening, a.socketURL, &websocket.DialOptions{
 		HTTPClient: &client,
-		HTTPHeader: http.Header{"Origin": {socketOrigin}},
+		HTTPHeader: headers,
 	})
+	a.logSocketDial(opening, headers, response, time.Since(started), err)
 	if err != nil {
 		cancel()
 		if response != nil {
@@ -155,15 +168,17 @@ func (a *Adapter) readSocket(ctx context.Context, req core.ChatReadRequest, sink
 			}
 			controlResult <- statusErr
 		}()
+		flush()
 	}
 	// failure содержит единственный отказ протокола либо транспорта, который закончил текущую подписку.
 	failure := networkFailure()
-	if wsjson.Write(opening, conn, command{ID: connectID, Connect: &connectCommand{Token: token}}) == nil {
+	if a.sendSocketCommand(opening, &session, command{ID: connectID, Connect: &connectCommand{Token: token}}) == nil {
 		failure = a.receive(attempt, opening, req, sink, &session, acknowledge)
 	}
 
 	_ = conn.CloseNow()
 	cancel()
+	a.logSocketCommand(opening, &session, nil, socketErrorResult(ctx.Err()), string(failure.reason))
 	if controlResult != nil {
 		// statusErr имеет приоритет над сетевым отказом, поскольку sink отозвал управляющий допуск.
 		if statusErr := <-controlResult; statusErr != nil {
@@ -196,9 +211,14 @@ func (a *Adapter) receive(attempt, opening context.Context, req core.ChatReadReq
 			cancel()
 		}
 		if err != nil {
+			a.logSocketCommand(opening, session, nil, socketErrorResult(err), "read_failed", slog.String("error", err.Error()))
+			if attempt.Err() == nil {
+				a.logSocketReadError(opening, session, err)
+			}
 			return socketReadFailure(err)
 		}
 		if kind != websocket.MessageText || !utf8.Valid(data) {
+			a.logSocketCommand(opening, session, nil, "rejected", "invalid_text_frame")
 			return networkFailure()
 		}
 		a.logFramePublications(attempt, req, data)
@@ -209,6 +229,8 @@ func (a *Adapter) receive(attempt, opening context.Context, req core.ChatReadReq
 			if attempt.Err() != nil {
 				return networkFailure()
 			}
+			// wire сохраняет исходную строку для записи ответа на команду.
+			wire := line
 			line = bytes.TrimSpace(line)
 			if len(line) == 0 {
 				continue
@@ -217,10 +239,11 @@ func (a *Adapter) receive(attempt, opening context.Context, req core.ChatReadReq
 			// reply несёт проверяемую оболочку команды, push либо heartbeat.
 			var reply protocolReply
 			if line[0] != '{' || json.Unmarshal(line, &reply) != nil {
+				a.logSocketCommand(opening, session, wire, "rejected", "invalid_json_reply")
 				return networkFailure()
 			}
 			// failure появляется, когда запись прерывает протокол или завершает подписку.
-			failure := a.receiveReply(attempt, opening, req, sink, session, reply, len(bytes.TrimSpace(line[1:len(line)-1])) == 0, acknowledge)
+			failure := a.receiveReply(attempt, opening, req, sink, session, reply, wire, len(bytes.TrimSpace(line[1:len(line)-1])) == 0, acknowledge)
 			if failure.state != "" {
 				return failure
 			}
@@ -233,11 +256,12 @@ func (a *Adapter) receive(attempt, opening context.Context, req core.ChatReadReq
 }
 
 // receiveReply обрабатывает одну запись reply на сокете session. heartbeat
-// отмечает пустой объект Centrifugo. Команды завершаются только подходящим ACK.
+// отмечает пустой объект Centrifugo, а wire сохраняет байты строки для журналирования.
+// Команды завершаются только подходящим ACK.
 // После ACK подписки публикации передаются в sink с исходным req.Token.
-func (a *Adapter) receiveReply(attempt, opening context.Context, req core.ChatReadRequest, sink core.ChatAdapterSink, session *socketSession, reply protocolReply, heartbeat bool, acknowledge func()) readFailure {
+func (a *Adapter) receiveReply(attempt, opening context.Context, req core.ChatReadRequest, sink core.ChatAdapterSink, session *socketSession, reply protocolReply, wire []byte, heartbeat bool, acknowledge func()) readFailure {
 	if reply.ID != 0 || reply.Connect != nil || reply.Subscribe != nil || reply.Error != nil {
-		return session.acceptAck(opening, reply, acknowledge)
+		return a.acceptAck(opening, session, reply, wire, acknowledge)
 	}
 	if heartbeat && session.pong {
 		// writeCtx ограничивает запись pong, cancel освобождает таймер после записи.
@@ -253,12 +277,14 @@ func (a *Adapter) receiveReply(attempt, opening context.Context, req core.ChatRe
 		return readFailure{}
 	}
 	if reply.Push.Disconnect != nil {
+		a.logSocketEnd(opening, session, "disconnect", reply.Push.Disconnect.Code, wire)
 		return disconnectFailure(reply.Push.Disconnect.Code)
 	}
 	if reply.Push.Channel != session.channel {
 		return readFailure{}
 	}
 	if reply.Push.Unsubscribe != nil {
+		a.logSocketEnd(opening, session, "unsubscribe", reply.Push.Unsubscribe.Code, wire)
 		return unsubscribeFailure(reply.Push.Unsubscribe.Code)
 	}
 	if session.pending == 0 && reply.Push.Publication != nil {
@@ -271,16 +297,25 @@ func (a *Adapter) receiveReply(attempt, opening context.Context, req core.ChatRe
 	return readFailure{}
 }
 
-// acceptAck принимает reply только для ожидаемой команды и этапа подписки.
-// opening ограничивает запись subscribe, acknowledge запускается после точного ACK.
-func (s *socketSession) acceptAck(opening context.Context, reply protocolReply, acknowledge func()) readFailure {
-	if opening.Err() != nil || s.pending == 0 || reply.ID != s.pending || reply.Push != nil {
+// acceptAck принимает reply только для команды ожидаемого этапа s. wire сохраняет
+// исходную строку подтверждения. opening ограничивает запись subscribe,
+// acknowledge запускается только после точного ACK.
+func (a *Adapter) acceptAck(opening context.Context, s *socketSession, reply protocolReply, wire []byte, acknowledge func()) readFailure {
+	// err отличает просроченный ответ от ACK другой команды или неверного формата.
+	if err := opening.Err(); err != nil {
+		a.logSocketCommand(opening, s, wire, socketErrorResult(err), "opening_deadline", slog.String("error", err.Error()))
+		return networkFailure()
+	}
+	if s.pending == 0 || reply.ID != s.pending || reply.Push != nil {
+		a.logSocketCommand(opening, s, wire, "rejected", "unexpected_ack")
 		return networkFailure()
 	}
 	if reply.Error != nil {
 		if reply.Connect != nil || reply.Subscribe != nil {
+			a.logSocketCommand(opening, s, wire, "rejected", "ambiguous_ack")
 			return networkFailure()
 		}
+		a.logSocketCommand(opening, s, wire, "rejected", "command_error", slog.Int("protocol_code", reply.Error.Code))
 		return commandFailure(reply.Error.Code)
 	}
 	switch s.pending {
@@ -288,21 +323,25 @@ func (s *socketSession) acceptAck(opening context.Context, reply protocolReply, 
 		if reply.Connect == nil || reply.Subscribe != nil || !validRequiredText(reply.Connect.Client, core.ChatIDBytes) ||
 			reply.Connect.Ping < 0 || reply.Connect.Ping > int64((time.Duration(math.MaxInt64)-pingGrace)/time.Second) ||
 			reply.Connect.Ping == 0 && reply.Connect.Pong {
+			a.logSocketCommand(opening, s, wire, "rejected", "invalid_connect_ack")
 			return networkFailure()
 		}
 		if reply.Connect.Ping > 0 {
 			s.idleTimeout = time.Duration(reply.Connect.Ping)*time.Second + pingGrace
 		}
 		s.pong = reply.Connect.Pong
-		if wsjson.Write(opening, s.conn, command{ID: subscribeID, Subscribe: &subscribeCommand{Channel: s.channel}}) != nil {
+		a.logSocketCommand(opening, s, wire, "confirmed", "", slog.String("provider_session_id", reply.Connect.Client))
+		if a.sendSocketCommand(opening, s, command{ID: subscribeID, Subscribe: &subscribeCommand{Channel: s.channel}}) != nil {
 			return networkFailure()
 		}
 		s.pending = subscribeID
 	case subscribeID:
 		if reply.Subscribe == nil || reply.Connect != nil {
+			a.logSocketCommand(opening, s, wire, "rejected", "invalid_subscribe_ack")
 			return networkFailure()
 		}
 		s.pending = 0
+		a.logSocketCommand(opening, s, wire, "confirmed", "")
 		acknowledge()
 	}
 	return readFailure{}

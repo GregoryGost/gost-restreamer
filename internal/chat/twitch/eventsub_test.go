@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -453,33 +452,39 @@ func TestEventSubLogsOriginalChatEvent(t *testing.T) {
 				t.Fatalf("Ошибка формы сообщения изменила исход чтения: %v", err)
 			}
 			awaitTwitchSignal(t, ctx, peer.closed)
+			assertTwitchHelixDiagnostics(t, output.Bytes(), level == slog.LevelDebug, "log-socket", "log-socket", "log-subscription")
+			// records читает все строки JSON. receivedMessages сохраняет только входящие сообщения в исходном порядке.
+			records := json.NewDecoder(&output)
+			var receivedMessages []map[string]any
+			for records.More() {
+				// record содержит одну строку JSON для отбора входящих сообщений.
+				var record map[string]any
+				// err сообщает о повреждении строки JSON.
+				if err := records.Decode(&record); err != nil {
+					t.Fatal(err)
+				}
+				if record["msg"] == "chat_message_received" {
+					receivedMessages = append(receivedMessages, record)
+				}
+			}
 			if level == slog.LevelInfo {
-				if output.Len() != 0 {
+				if len(receivedMessages) != 0 {
 					t.Fatal("Записи о сообщениях появились при уровне INFO")
 				}
 				return
 			}
-			// records читает фактические строки журнала после завершения читателя.
-			records := json.NewDecoder(&output)
+			if len(receivedMessages) != 4 {
+				t.Fatalf("Получено %d записей о сообщениях вместо 4", len(receivedMessages))
+			}
 			// index соответствует каждому полученному сообщению, payload хранит его точный JSON.
 			for index, payload := range []string{filtered, futureVersion, public, malformed} {
-				// record содержит одну запись обработчика JSON для сверки полей.
-				var record map[string]any
-				// decodeErr означает, что ожидаемая запись не поступила либо не читается.
-				if decodeErr := records.Decode(&record); decodeErr != nil {
-					t.Fatal(decodeErr)
-				}
+				// record содержит журнал входящего сообщения на проверяемой позиции.
+				record := receivedMessages[index]
 				if record["msg"] != "chat_message_received" || record["level"] != "DEBUG" || record["component"] != "chat" || record["provider"] != string(core.ChatTwitch) ||
 					record["stream_id"] != string(request.StreamID) || record["session_id"] != string(request.Key.Session.SessionID) ||
 					record["channel_id"] != testBroadcasterID || record["provider_message_id"] != []string{"filtered", "future-version", "public", "malformed"}[index] || record["payload"] != payload {
 					t.Fatalf("Запись %d потеряла идентификаторы или исходное сообщение: %v", index, record)
 				}
-			}
-			// extra позволяет обнаружить лишние записи об управляющих кадрах.
-			var extra map[string]any
-			// decodeErr равен EOF после четырёх ожидаемых записей.
-			if decodeErr := records.Decode(&extra); !errors.Is(decodeErr, io.EOF) {
-				t.Fatalf("Лишняя запись журнала: %v, %v", extra, decodeErr)
 			}
 		})
 	}
@@ -493,6 +498,9 @@ func TestEventSubRejectsUnconfirmedSubscription(t *testing.T) {
 	defer cancel()
 	// fixture предлагает подтверждение с чужим ID сокета.
 	fixture := newSocketTestFixture(t, ctx, core.DefaultChatLimits())
+	// output хранит подробный журнал ответа 202 и отклонения чужой подписки.
+	var output bytes.Buffer
+	fixture.adapter.logger = slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	// overlaps учитывает второй сокет, который здесь не требуется.
 	var overlaps atomic.Int32
 	// sink не разрешает CONNECTED, а finished возвращает итог этой попытки.
@@ -509,6 +517,7 @@ func TestEventSubRejectsUnconfirmedSubscription(t *testing.T) {
 		t.Fatalf("Чужая подписка обработана как подтверждённая, ошибка %v", err)
 	}
 	awaitTwitchSignal(t, ctx, peer.closed)
+	assertTwitchHelixDiagnostics(t, output.Bytes(), true, "socket-one", "socket-other", "subscription-one")
 }
 
 // TestEventSubManagedHandoverKeepsOldReaderUntilWelcome проверяет приём сообщения
