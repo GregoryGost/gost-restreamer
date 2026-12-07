@@ -3,12 +3,14 @@ package chat
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"math/rand/v2"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/GregoryGost/gost-restreamer/internal/chat/diagnostic"
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 )
 
@@ -61,38 +63,49 @@ func (m *Manager) startDiscoveryLocked(member *managedSource) {
 func (m *Manager) discover(member *managedSource, source core.ChatSource, adapter core.ChatAdapterPort) {
 	defer m.finishDiscovery()
 	// retries задаёт бюджет этого поколения, video сохраняет выбор до подтверждения чата.
-	retries := newRetrySchedule(m.limits)
+	retries := newRetrySchedule(m, source.Provider, "discover")
 	var video discoveryVideo
+	// scope хранит идентификаторы источника. ctx добавляет ID очередной попытки обнаружения.
+	scope := sessionDiagnostic(member.ctx, member.session, source.AccountID, slog.String("source_id", string(source.ID)))
+	ctx := scope
+	// Запись отмечает прекращение обнаружения из-за отзыва этого поколения источника.
+	defer func() {
+		if ctx.Err() != nil {
+			diagnostic.Event(ctx, m.logger, slog.LevelInfo, "chat_discovery_result", source.Provider, "discover",
+				slog.String("result", "canceled"), slog.String("reason", "canceled"))
+		}
+	}()
 	// resolver доступен адаптерам, которые могут проверять известное видео без нового поиска.
 	resolver, _ := adapter.(core.ChatBroadcastResolver)
 	for member.ctx.Err() == nil {
-		if !retries.waitForSlot(member.ctx) {
+		if !retries.waitForSlot(ctx) {
 			return
 		}
-		m.reportDiscovery(member, core.ChatDiscovering, core.ChatReasonNone)
+		ctx = m.attemptDiagnostic(scope)
+		m.reportDiscovery(ctx, member, core.ChatDiscovering, core.ChatReasonNone)
 		// found содержит проверяемое обнаружение, err сообщает о временном отказе либо отсутствии доступа.
-		found, err := m.discoverOnce(member, source, adapter, resolver, video.id, retries)
+		found, err := m.discoverOnce(ctx, member, source, adapter, resolver, video.id, retries)
 		if member.ctx.Err() != nil {
 			return
 		}
 		if err != nil {
 			// state и reason сообщают о причине безопасным типизированным значением.
 			state, reason := credentialStatus(err)
-			m.reportDiscovery(member, state, reason)
+			m.reportDiscovery(ctx, member, state, reason)
 			// delay сохраняет ограничения поиска канала и проверки полномочий.
 			delay := found.RetryAfter
 			// retry содержит безопасный интервал, указанный на границе полномочий.
 			if retry := credentialRetry(err); retry != nil {
 				delay = max(delay, retry.RetryAfter)
 			}
-			if terminalReaderState(state) || !retries.wait(member.ctx, delay) {
+			if terminalReaderState(state) || !retries.wait(ctx, string(reason), delay) {
 				return
 			}
 			continue
 		}
-		// outcome сообщает, получен ли канал, требуется ли ещё одна попытка либо обнаружение окончено.
-		outcome := m.useDiscovery(member, source.Provider, found, &video, resolver != nil)
-		if !outcome || !retries.wait(member.ctx, found.RetryAfter) {
+		// repeat разрешает новый запрос, reason объясняет связанную с ним задержку.
+		repeat, reason := m.useDiscovery(ctx, member, source.Provider, found, &video, resolver != nil)
+		if !repeat || !retries.wait(ctx, reason, found.RetryAfter) {
 			return
 		}
 	}
@@ -110,15 +123,19 @@ func (m *Manager) finishDiscovery() {
 // После раннего HTTP 401 от VK Видео Live слот запроса уже свободен. Метод проверяет исходный
 // допуск, восстанавливает полномочия и повторяет запрос один раз с тем же ограничением времени.
 // Задержка первого 401 сохраняется, если понадобится новая плановая попытка.
-func (m *Manager) discoverOnce(member *managedSource, source core.ChatSource, adapter core.ChatAdapterPort, resolver core.ChatBroadcastResolver, videoID string, retries *retrySchedule) (core.ChatDiscovery, error) {
+func (m *Manager) discoverOnce(ctx context.Context, member *managedSource, source core.ChatSource, adapter core.ChatAdapterPort, resolver core.ChatBroadcastResolver, videoID string, retries *retrySchedule) (core.ChatDiscovery, error) {
 	if !m.lockSourceAdmission(member.ctx, member) {
 		return core.ChatDiscovery{}, member.ctx.Err()
 	}
 	// limited и cancel ограничивают всю конечную попытку, включая очередь сетевого слота.
-	limited, cancel := context.WithTimeout(member.ctx, m.limits.HTTPTimeout)
+	limited, cancel := context.WithTimeout(ctx, m.limits.HTTPTimeout)
 	retries.recordStart()
 	m.mu.Unlock()
+	// flush выводит ход обнаружения после последнего сетевого шага и возврата его слота.
+	limited, flush := diagnostic.Stage(limited)
+	defer flush()
 	defer cancel()
+	diagnostic.Event(limited, m.logger, slog.LevelDebug, "chat_discovery_result", source.Provider, "discover", slog.String("result", "started"))
 	// credentials содержит серверный набор источника, err сообщает об отказе его владельца.
 	credentials, err := m.credentials.Credentials(limited, source.AccountID)
 	if err != nil {
@@ -178,18 +195,19 @@ func (m *Manager) discoverWithCredentials(ctx context.Context, member *managedSo
 	return core.ChatDiscovery{}, ctx.Err()
 }
 
-// useDiscovery применяет результат и возвращает true, когда нужен новый запрос.
+// useDiscovery применяет сетевой результат found к источнику member. Возвращает необходимость
+// нового запроса и его причину. ctx сохраняет идентификатор попытки при публикации результата.
 // При supportsResolution ранее выбранное видео перепроверяется отдельно от поиска.
-func (m *Manager) useDiscovery(member *managedSource, provider core.ChatProvider, found core.ChatDiscovery, video *discoveryVideo, supportsResolution bool) bool {
+func (m *Manager) useDiscovery(ctx context.Context, member *managedSource, provider core.ChatProvider, found core.ChatDiscovery, video *discoveryVideo, supportsResolution bool) (bool, string) {
 	// choices содержит ограниченные проверенные варианты, ok подтверждает соблюдение входного бюджета.
 	choices, ok := boundedBroadcasts(found.Broadcasts, min(m.limits.SnapshotMetadataBytes, m.limits.UpstreamHTTPBytes))
 	if !ok || found.RetryAfter < 0 || found.State != "" && found.State.Validate() != nil || found.Reason.Validate() != nil || found.ChannelID != "" && !validDiscoveryID(found.ChannelID) || provider != core.ChatYouTube && len(choices) > 0 {
-		m.reportDiscovery(member, core.ChatFailed, core.ChatReasonConfiguration)
-		return false
+		m.reportDiscovery(ctx, member, core.ChatFailed, core.ChatReasonConfiguration)
+		return false, ""
 	}
 	if terminalReaderState(found.State) {
-		m.reportDiscovery(member, found.State, found.Reason)
-		return false
+		m.reportDiscovery(ctx, member, found.State, found.Reason)
+		return false, ""
 	}
 	if supportsResolution && video.id != "" && len(choices) == 0 && found.State != core.ChatRetrying {
 		if video.explicit {
@@ -198,13 +216,13 @@ func (m *Manager) useDiscovery(member *managedSource, provider core.ChatProvider
 			if reason == core.ChatReasonNone {
 				reason = core.ChatReasonUnavailable
 			}
-			m.reportDiscovery(member, core.ChatFailed, reason)
-			return false
+			m.reportDiscovery(ctx, member, core.ChatFailed, reason)
+			return false, ""
 		}
 		// Автоматически найденное видео больше недоступно. Следующая попытка снова ищет эфир.
 		*video = discoveryVideo{}
-		m.reportDiscovery(member, core.ChatDiscovering, core.ChatReasonNoBroadcast)
-		return true
+		m.reportDiscovery(ctx, member, core.ChatDiscovering, core.ChatReasonNoBroadcast)
+		return true, string(core.ChatReasonNoBroadcast)
 	}
 	// channel содержит фактический чат. started содержит при наличии платформенное время эфира.
 	channel := found.ChannelID
@@ -218,8 +236,8 @@ func (m *Manager) useDiscovery(member *managedSource, provider core.ChatProvider
 			if index >= 0 {
 				choice = choices[index]
 			} else if supportsResolution {
-				m.reportDiscovery(member, core.ChatFailed, core.ChatReasonConfiguration)
-				return false
+				m.reportDiscovery(ctx, member, core.ChatFailed, core.ChatReasonConfiguration)
+				return false, ""
 			}
 		} else if len(choices) == 1 {
 			choice = choices[0]
@@ -227,26 +245,26 @@ func (m *Manager) useDiscovery(member *managedSource, provider core.ChatProvider
 				video.id = choice.VideoID
 			}
 		} else {
-			if !m.offerChoices(member, choices) {
-				return false
+			if !m.offerChoices(ctx, member, choices) {
+				return false, ""
 			}
 			select {
 			case <-member.ctx.Done():
-				return false
+				return false, ""
 			case choice = <-member.selection:
 				*video = discoveryVideo{id: choice.VideoID, explicit: true}
 				if supportsResolution {
 					// Чат мог перейти к другому видео, пока оператор выбирал из списка.
-					m.reportDiscovery(member, core.ChatDiscovering, core.ChatReasonNone)
-					return true
+					m.reportDiscovery(ctx, member, core.ChatDiscovering, core.ChatReasonNone)
+					return true, "resolve_broadcast"
 				}
 			}
 		}
 		channel, started = choice.ChannelID, choice.StartedAt
 	}
 	if channel != "" {
-		m.acceptDiscovery(member, channel, started)
-		return false
+		m.acceptDiscovery(ctx, member, channel, started)
+		return false, ""
 	}
 	// state и reason сохраняют проверенные статусы адаптера и дают безопасное ожидание по умолчанию.
 	state, reason := found.State, found.Reason
@@ -256,8 +274,8 @@ func (m *Manager) useDiscovery(member *managedSource, provider core.ChatProvider
 	if reason == core.ChatReasonNone {
 		reason = core.ChatReasonNoBroadcast
 	}
-	m.reportDiscovery(member, state, reason)
-	return true
+	m.reportDiscovery(ctx, member, state, reason)
+	return true, string(reason)
 }
 
 // validDiscoveryID ограничивает внешний идентификатор чата или видео до удержания в реестре.
@@ -314,41 +332,72 @@ func (m *Manager) lockSourceAdmission(ctx context.Context, member *managedSource
 	return m.lockAdmission(ctx, func() bool { return m.currentDiscoveryLocked(ctx, member) })
 }
 
-// reportDiscovery публикует результат после открытия конфигурационного допуска для того же участника.
-func (m *Manager) reportDiscovery(member *managedSource, state core.ChatSourceState, reason core.ChatReason) {
+// reportDiscovery применяет state и reason после проверки исходной привязки member. ctx передаёт
+// корреляцию в журнал после освобождения допуска. Начало сетевой попытки фиксирует discoverOnce.
+func (m *Manager) reportDiscovery(ctx context.Context, member *managedSource, state core.ChatSourceState, reason core.ChatReason) {
 	if !m.lockSourceAdmission(member.ctx, member) {
 		return
 	}
-	defer m.mu.Unlock()
 	m.setSourceStatusLocked(member, state, reason)
+	// provider берётся из принятой конфигурации источника под защитой Manager.mu.
+	provider := member.value.Provider
+	m.mu.Unlock()
+	if state == core.ChatDiscovering && reason == core.ChatReasonNone {
+		return
+	}
+	// level отделяет регулярное ожидание от отказа. result описывает принятый этап обнаружения.
+	level, result := slog.LevelDebug, "pending"
+	switch {
+	case state == core.ChatWaitingChat:
+		result = "waiting"
+	case state == core.ChatRetrying:
+		level, result = slog.LevelWarn, "retrying"
+	case state == core.ChatStopped:
+		level, result = slog.LevelInfo, "stopped"
+	case terminalReaderState(state):
+		level, result = slog.LevelWarn, "failed"
+	}
+	diagnostic.Event(ctx, m.logger, level, "chat_discovery_result", provider, "discover",
+		slog.String("result", result), slog.String("state", string(state)), slog.String("reason", string(reason)))
 }
 
 // offerChoices сохраняет уникальное поколение набора и переводит текущую привязку в ожидание выбора.
-func (m *Manager) offerChoices(member *managedSource, values []core.ChatBroadcast) bool {
+func (m *Manager) offerChoices(ctx context.Context, member *managedSource, values []core.ChatBroadcast) bool {
 	if !m.lockSourceAdmission(member.ctx, member) {
 		return false
 	}
-	defer m.mu.Unlock()
+	// provider связывает результат с принятой конфигурацией.
+	provider := member.value.Provider
 	if m.nextDiscovery == ^uint64(0) {
 		m.setSourceStatusLocked(member, core.ChatFailed, core.ChatReasonLimit)
+		m.mu.Unlock()
+		diagnostic.Event(ctx, m.logger, slog.LevelWarn, "chat_discovery_result", provider, "discover",
+			slog.String("result", "failed"), slog.String("reason", string(core.ChatReasonLimit)))
 		return false
 	}
 	m.nextDiscovery++
 	member.discovery = &broadcastChoices{generation: m.nextDiscovery, values: values}
 	m.setSourceStatusLocked(member, core.ChatWaitingChat, core.ChatReasonSelectionRequired)
+	m.mu.Unlock()
+	diagnostic.Event(ctx, m.logger, slog.LevelInfo, "chat_discovery_result", provider, "discover",
+		slog.String("result", "selection_required"), slog.String("reason", string(core.ChatReasonSelectionRequired)), slog.Int("candidate_count", len(values)))
 	return true
 }
 
 // acceptDiscovery присоединяет только активную исходную привязку к фактическому общему каналу.
-func (m *Manager) acceptDiscovery(member *managedSource, channel string, started *time.Time) {
+func (m *Manager) acceptDiscovery(ctx context.Context, member *managedSource, channel string, started *time.Time) {
 	if !m.lockSourceAdmission(member.ctx, member) {
 		return
 	}
-	defer m.mu.Unlock()
+	// provider сохраняет площадку принятой привязки перед снятием блокировки.
+	provider := member.value.Provider
 	member.discovery = nil
 	member.channelID = channel
 	member.status.BroadcastAt = started
 	m.attachReaderLocked(member)
+	m.mu.Unlock()
+	diagnostic.Event(ctx, m.logger, slog.LevelInfo, "chat_discovery_result", provider, "discover",
+		slog.String("result", "discovered"), slog.String("channel_id", channel))
 }
 
 // BroadcastChoices возвращает независимую копию текущих вариантов исходного источника в этом запуске.
@@ -497,11 +546,16 @@ type retrySchedule struct {
 	attempts []time.Time
 	// backoff растёт до настроенного максимума после последовательных временных отказов.
 	backoff time.Duration
+	// logger принимает решение о задержке. provider и operation определяют владельца попыток.
+	logger    *slog.Logger
+	provider  core.ChatProvider
+	operation string
 }
 
 // newRetrySchedule начинает отдельный бюджет попыток владельца обнаружения или чтения.
-func newRetrySchedule(limits core.ChatLimits) *retrySchedule {
-	return &retrySchedule{limits: limits, backoff: limits.ReconnectMinBackoff}
+func newRetrySchedule(manager *Manager, provider core.ChatProvider, operation string) *retrySchedule {
+	return &retrySchedule{limits: manager.limits, backoff: manager.limits.ReconnectMinBackoff,
+		logger: manager.logger, provider: provider, operation: operation}
 }
 
 // waitForSlot ждёт освобождения места в скользящем окне. У владельца только одна горутина,
@@ -519,7 +573,10 @@ func (r *retrySchedule) waitForSlot(ctx context.Context) bool {
 		if len(r.attempts) < r.limits.ReconnectAttempts {
 			return true
 		}
-		if !waitRetry(ctx, time.Until(r.attempts[0].Add(r.limits.ReconnectWindow))) {
+		// delay отсчитывает остаток времени до выхода самой старой попытки из окна.
+		delay := time.Until(r.attempts[0].Add(r.limits.ReconnectWindow))
+		logChatRetry(ctx, r.logger, r.provider, r.operation, "sliding_window", string(core.ChatReasonLimit), delay, 0)
+		if !waitRetry(ctx, delay) {
 			return false
 		}
 	}
@@ -533,8 +590,10 @@ func (r *retrySchedule) recordStart() { r.attempts = append(r.attempts, time.Now
 // resetBackoff восстанавливает исходную задержку после подтверждённой подписки.
 func (r *retrySchedule) resetBackoff() { r.backoff = r.limits.ReconnectMinBackoff }
 
-// wait учитывает превышающий локальную задержку интервал площадки и отмену ожидания.
-func (r *retrySchedule) wait(ctx context.Context, retryAfter time.Duration) bool {
+// wait вычисляет задержку с разбросом и нижней границей floor. При обнаружении
+// эта граница учитывает ограничения адаптера, в том числе местный темп поиска.
+// ctx ограничивает ожидание, reason связывает вычисление с причиной предыдущего результата.
+func (r *retrySchedule) wait(ctx context.Context, reason string, floor time.Duration) bool {
 	// room удерживает задержку с разбросом в пределах заданного максимума, delay применяется к этой попытке.
 	room := min(r.backoff/4, r.limits.ReconnectMaxBackoff-r.backoff)
 	delay := r.backoff
@@ -542,7 +601,9 @@ func (r *retrySchedule) wait(ctx context.Context, retryAfter time.Duration) bool
 		delay += time.Duration(rand.Int64N(int64(room)))
 	}
 	r.backoff += min(r.backoff, r.limits.ReconnectMaxBackoff-r.backoff)
-	return waitRetry(ctx, max(delay, retryAfter))
+	delay = max(delay, floor)
+	logChatRetry(ctx, r.logger, r.provider, r.operation, "backoff", reason, delay, floor)
+	return waitRetry(ctx, delay)
 }
 
 // waitRetry освобождает таймер при окончании задержки либо отмене владельца.

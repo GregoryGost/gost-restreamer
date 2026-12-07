@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/GregoryGost/gost-restreamer/internal/chat/diagnostic"
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 )
 
@@ -33,11 +35,19 @@ const (
 // search сообщает, что запрос относится к отдельной квоте search.list.
 func (o restOperation) search() bool { return o == restSearch || o == restSearchNext }
 
+// name возвращает имя метода YouTube, общее для страниц поиска и для обоих вариантов videos.list.
+func (o restOperation) name() string {
+	if o.search() {
+		return "search.list"
+	}
+	return "videos.list"
+}
+
 // restFailure содержит только сведения, необходимые для безопасного статуса и повтора.
 type restFailure struct {
 	// reason содержит код причины либо пустое значение при успешном запросе.
 	reason core.ChatReason
-	// retryAfter задаёт нижнюю границу задержки следующей попытки.
+	// retryAfter задаёт нижнюю границу следующей попытки с учётом рассчитанных ограничений.
 	retryAfter time.Duration
 	// daily отмечает подтверждённое исчерпание суточной квоты Google.
 	daily bool
@@ -68,8 +78,8 @@ type restPage[T any] struct {
 	NextPageToken string `json:"nextPageToken"`
 }
 
-// googleRESTError читает машинные поля ошибки Google. Сообщения и metadata
-// не декодируются, поскольку могут содержать секреты или параметры запроса.
+// googleRESTError содержит машинные поля ошибки Google, по которым адаптер
+// определяет безопасный статус. Полное тело остаётся отдельным полем журнала.
 type googleRESTError struct {
 	// Error содержит кодовые причины в старом и новом форматах Google.
 	Error struct {
@@ -93,8 +103,31 @@ type googleRESTError struct {
 // getREST выполняет одну операцию Google с ограничением времени и объёма.
 // params кодируются в URL, key передаётся отдельным заголовком. result заполняется
 // только для успешного статуса и корректного JSON. Временные и постоянные отказы
-// превращаются в restFailure, через error выходит только отмена контекста вызывающего.
-func (a *Adapter) getREST(ctx context.Context, operation restOperation, key string, params url.Values, result any) (restFailure, error) {
+// превращаются в failure, через returnErr выходит только отмена контекста вызывающего.
+// Запись использует уже прочитанное тело и создаётся после его закрытия и возврата
+// сетевого слота. Вызывающая операция может отложить вывод до окончания всех запросов.
+func (a *Adapter) getREST(ctx context.Context, operation restOperation, key string, params url.Values, result any) (failure restFailure, returnErr error) {
+	// exchange накапливает запрос, ответ и наблюдаемый исход для записи после освобождения слота.
+	var exchange diagnostic.HTTPExchange
+	// started отмечает вызов HTTP-клиента, quotaWait хранит срок при отказе до вызова,
+	// а bodyResult объясняет, почему тело непригодно для разбора.
+	var started time.Time
+	var quotaWait time.Duration
+	var bodyResult string
+	// observe ограничивает подготовку записи уровнем DEBUG.
+	observe := a.logger != nil && a.logger.Enabled(ctx, slog.LevelDebug)
+	if observe {
+		// После закрытия тела и возврата слота функция фиксирует выполненный запрос
+		// либо отказ квоты до передачи запроса HTTP-клиенту.
+		defer func() {
+			if exchange.Request != nil {
+				exchange.Elapsed = time.Since(started)
+				a.logREST(ctx, operation, exchange, failure, returnErr, bodyResult)
+			} else if quotaWait > 0 {
+				a.logLocalQuota(ctx, operation, quotaWait)
+			}
+		}()
+	}
 	// limited ограничивает ожидание слота и сетевой запрос. cancel освобождает таймер.
 	limited, cancel := context.WithTimeout(ctx, a.limits.HTTPTimeout)
 	defer cancel()
@@ -119,13 +152,18 @@ func (a *Adapter) getREST(ctx context.Context, operation restOperation, key stri
 	if limited.Err() != nil {
 		return restFailure{reason: core.ChatReasonNetwork}, ctx.Err()
 	}
-	// retry содержит срок отказа общего бюджета перед отправкой запроса.
-	if retry := a.quota.take(a.now(), operation); retry > 0 {
-		return restFailure{reason: core.ChatReasonQuota, retryAfter: retry}, nil
+	if quotaWait = a.quota.take(a.now(), operation); quotaWait > 0 {
+		return restFailure{reason: core.ChatReasonQuota, retryAfter: quotaWait}, nil
 	}
-	// response открывает тело, а err остаётся внутри адаптера и не выводится наружу.
+	if observe {
+		started = time.Now()
+		exchange.Request = request
+	}
+	// response открывает тело. err сохраняет исход HTTP-клиента для журнала.
 	response, err := a.httpClient.Do(request)
+	exchange.Response, exchange.Err = response, err
 	if err != nil {
+		exchange.Result = "transport_error"
 		return restFailure{reason: core.ChatReasonNetwork}, ctx.Err()
 	}
 	// Callback освобождает соединение даже при повреждённом или чрезмерном теле.
@@ -135,27 +173,106 @@ func (a *Adapter) getREST(ctx context.Context, operation restOperation, key stri
 	maximum := int64(a.limits.UpstreamHTTPBytes)
 	// body содержит ограниченный ответ. err сообщает о незавершённом чтении.
 	body, err := io.ReadAll(io.LimitReader(response.Body, maximum+1))
+	switch {
+	case err != nil:
+		bodyResult = "read_error"
+		exchange.Err = err
+	case int64(len(body)) > maximum:
+		bodyResult = "too_large"
+	default:
+		exchange.ResponseBody = body
+	}
 	if ctx.Err() != nil {
 		return restFailure{}, ctx.Err()
 	}
-	if err != nil || int64(len(body)) > maximum || !utf8.Valid(body) {
+	if bodyResult == "" && !utf8.Valid(body) {
+		bodyResult = "invalid_utf8"
+	}
+	if bodyResult != "" {
 		body = nil
 	}
 	if response.StatusCode != http.StatusOK {
-		// failure отражает только проверенные причины и безопасную задержку по HTTP.
-		failure := classifyRESTFailure(operation, response.StatusCode, body)
+		exchange.Result = "rejected"
+		failure = classifyRESTFailure(operation, response.StatusCode, body)
 		// now фиксирует момент получения отказа для абсолютных и относительных сроков.
 		now := a.now()
-		failure.retryAfter = parseRetryAfter(response.Header.Get("Retry-After"), now)
+		// headerDelay содержит рекомендацию сервиса, recognized отличает нулевую рекомендацию от её отсутствия.
+		headerDelay, recognized := parseRetryAfter(response.Header.Get("Retry-After"), now)
+		failure.retryAfter = headerDelay
+		if observe && recognized {
+			exchange.Attrs = append(exchange.Attrs, slog.Int64("retry_after_ms", headerDelay.Milliseconds()))
+		}
 		if failure.daily || failure.sharedRate {
 			failure.retryAfter = a.quota.pause(now, operation, max(failure.retryAfter, a.limits.ReconnectMinBackoff), failure.daily)
 		}
 		return failure, nil
 	}
-	if json.Unmarshal(body, result) != nil {
+	// decodeErr показывает, получил ли вызывающий корректный JSON в ожидаемом представлении.
+	if decodeErr := json.Unmarshal(body, result); decodeErr != nil {
+		exchange.Result = "invalid_response"
+		switch bodyResult {
+		case "read_error":
+			exchange.Result = "transport_error"
+		case "":
+			exchange.Err = decodeErr
+		}
 		return restFailure{reason: core.ChatReasonNetwork}, nil
 	}
+	// page и ok отделяют успешный поиск без видео от пустых страниц других методов
+	// и от ответа без обязательного массива items.
+	if page, ok := result.(*restPage[searchItem]); observe && ok && operation == restSearch &&
+		page.Items != nil && len(page.Items) == 0 && page.NextPageToken == "" {
+		exchange.Result = "empty"
+	}
 	return restFailure{}, nil
+}
+
+// logREST дополняет запись HTTP исходом разбора и рассчитанным сроком общей квоты.
+// Рекомендация Retry-After добавляется отдельно при разборе ответа.
+// При отмене returnErr завершает вызов даже после получения HTTP-ответа.
+func (a *Adapter) logREST(ctx context.Context, operation restOperation, exchange diagnostic.HTTPExchange, failure restFailure, returnErr error, bodyResult string) {
+	switch {
+	case errors.Is(returnErr, context.DeadlineExceeded):
+		exchange.Result = "timeout"
+		exchange.Attrs = append(exchange.Attrs, slog.String("reason", "timeout"))
+	case returnErr != nil:
+		exchange.Result = "canceled"
+		exchange.Attrs = append(exchange.Attrs, slog.String("reason", "canceled"))
+	case failure.reason != core.ChatReasonNone:
+		exchange.Attrs = append(exchange.Attrs, slog.String("reason", string(failure.reason)))
+	case exchange.Result == "empty":
+		exchange.Attrs = append(exchange.Attrs, slog.String("reason", string(core.ChatReasonNoBroadcast)))
+	}
+	if exchange.Err == nil {
+		exchange.Err = returnErr
+	}
+	if failure.daily || failure.sharedRate {
+		exchange.Attrs = append(exchange.Attrs, slog.Int64("quota_delay_ms", failure.retryAfter.Milliseconds()))
+	}
+	if failure.reason == core.ChatReasonQuota {
+		exchange.Attrs = append(exchange.Attrs, slog.String("quota_scope", "google"))
+		switch {
+		case failure.daily:
+			exchange.Attrs = append(exchange.Attrs, slog.String("quota_kind", "daily"))
+		case failure.sharedRate:
+			exchange.Attrs = append(exchange.Attrs, slog.String("quota_kind", "shared_rate"))
+		}
+	}
+	if operation == restKeyProbe {
+		exchange.Attrs = append(exchange.Attrs, slog.String("purpose", "key_probe"))
+	}
+	if bodyResult != "" {
+		exchange.Attrs = append(exchange.Attrs, slog.String("body_result", bodyResult))
+	}
+	diagnostic.HTTP(ctx, a.logger, core.ChatYouTube, operation.name(), exchange)
+}
+
+// logLocalQuota фиксирует отказ до обращения к YouTube. retry задаёт оставшуюся
+// паузу допуска, включая ранее подтверждённое ограничение Google, если оно ещё действует.
+func (a *Adapter) logLocalQuota(ctx context.Context, operation restOperation, retry time.Duration) {
+	diagnostic.Event(ctx, a.logger, slog.LevelDebug, "chat_provider_request_skipped", core.ChatYouTube, operation.name(),
+		slog.String("result", "skipped"), slog.String("reason", string(core.ChatReasonQuota)),
+		slog.String("quota_scope", "local"), slog.Int64("local_quota_delay_ms", retry.Milliseconds()))
 }
 
 // classifyRESTFailure проверяет машинные причины Google и сохраняет различие
@@ -239,17 +356,17 @@ func preferRESTReason(current, next restFailure) restFailure {
 	return current
 }
 
-// parseRetryAfter разбирает обе формы HTTP Retry-After.
-// Слишком большая длительность ограничивается представимым значением Go.
-func parseRetryAfter(value string, now time.Time) time.Duration {
+// parseRetryAfter разбирает обе формы HTTP Retry-After и сообщает, была ли форма распознана.
+// Прошедшая дата даёт ноль. Слишком большая длительность ограничивается представимым значением Go.
+func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {
 	value = strings.TrimSpace(value)
 	// seconds содержит задержку Google в секундах, err отличает её от HTTP-даты.
 	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
-		return time.Duration(min(seconds, uint64(math.MaxInt64/int64(time.Second)))) * time.Second
+		return time.Duration(min(seconds, uint64(math.MaxInt64/int64(time.Second)))) * time.Second, true
 	}
 	// until содержит абсолютный срок Google, err отмечает неподходящий формат.
 	if until, err := http.ParseTime(value); err == nil {
-		return max(until.Sub(now), 0)
+		return max(until.Sub(now), 0), true
 	}
-	return 0
+	return 0, false
 }

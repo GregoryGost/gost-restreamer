@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 	"github.com/GregoryGost/gost-restreamer/internal/media/ffmpeg"
@@ -22,22 +23,37 @@ type cleanupProbe struct {
 	found, unknown bool
 }
 
+// cleanupFailure сохраняет диагностические поля неподтверждённой очистки до конца текущего прохода.
+type cleanupFailure struct {
+	// intent определяет точную сессию или прежнее поколение выходного исполнения.
+	intent core.CleanupIntent
+	// level выбирает тяжесть сообщения о неподтверждённом результате.
+	level slog.Level
+	// reason различает отказ физической очистки и отмену ожидания.
+	reason string
+	// err сохраняет исходную ошибку обработанного намерения.
+	err error
+}
+
 // reconcileCleanup обрабатывает страницу текущих намерений очистки исполнения и после неё продвигает
-// постраничную проверку прежних областей процессов.
-func (m *Manager) reconcileCleanup(ctx context.Context) {
+// постраничную проверку прежних областей процессов. Вызывающий получает исходы для журнала после
+// завершения остальных шагов под тем же сроком.
+func (m *Manager) reconcileCleanup(ctx context.Context) []cleanupFailure {
 	// page содержит страницу незавершённых намерений очистки; err сохраняет результат чтения и
 	// локальной очистки.
 	page, err := m.config.Core.ListCleanups(ctx, core.PageRequest{Query: core.ListQuery{Limit: m.config.PageSize, PendingOnly: true}, Cursor: m.cleanupCursor})
 	if err != nil {
 		m.log(err, "cleanup_list")
-		return
+		return nil
 	}
 	m.cleanupCursor = page.NextCursor
 	defer m.advanceRecovery(ctx)
+	// failures содержит отказы обработанных намерений текущей страницы.
+	var failures []cleanupFailure
 	// intent содержит очередное намерение текущей страницы для проверки runtime-ресурсов.
 	for _, intent := range page.Items {
 		if ctx.Err() != nil {
-			return
+			break
 		}
 		if intent.Kind != core.CleanupRuntime {
 			continue
@@ -50,11 +66,38 @@ func (m *Manager) reconcileCleanup(ctx context.Context) {
 		// pendingGroup сообщает о неподтверждённой физической остановке группы, включая случай,
 		// когда она завершила ожидание по сроку самого reconcile.
 		pendingGroup := errors.Is(err, ffmpeg.ErrCleanupPending)
-		if err != nil && (pendingGroup ||
-			!errors.Is(err, processowner.ErrPending) && !errors.Is(err, core.ErrNotReady) && !errors.Is(err, context.DeadlineExceeded)) {
-			m.log(err, "runtime_cleanup")
+		if err != nil && (pendingGroup || !errors.Is(err, processowner.ErrPending) && !errors.Is(err, core.ErrNotReady)) {
+			// level и reason различают ошибку очистки и отменённое ожидание подтверждения.
+			level, reason := slog.LevelError, "cleanup_failed"
+			switch {
+			case pendingGroup:
+				reason = "group_cleanup_unconfirmed"
+			case errors.Is(err, context.DeadlineExceeded):
+				level, reason = slog.LevelDebug, "deadline_exceeded"
+			case errors.Is(err, context.Canceled):
+				level, reason = slog.LevelDebug, "canceled"
+			}
+			failures = append(failures, cleanupFailure{intent: intent, level: level, reason: reason, err: err})
 		}
 	}
+	return failures
+}
+
+// logRuntimeCleanup связывает неподтверждённое завершение очистки с точным намерением intent.
+// level и reason описывают исход очередной попытки, err содержит исходную ошибку.
+func (m *Manager) logRuntimeCleanup(ctx context.Context, intent core.CleanupIntent, level slog.Level, reason string, err error) {
+	// attrs содержит идентификаторы очищаемого исполнения, а для выхода — его прежнее поколение.
+	attrs := []slog.Attr{
+		slog.String("component", "session"), slog.String("operation", "runtime_cleanup"),
+		slog.String("outcome", "cleanup_unconfirmed"), slog.String("reason", reason),
+		slog.String("cleanup_id", string(intent.ID)), slog.String("stream_id", string(intent.StreamID)),
+		slog.String("session_id", string(intent.SessionID)), slog.Uint64("lifecycle", intent.Lifecycle), slog.Any("error", err),
+	}
+	if intent.OutputID != "" {
+		attrs = append(attrs, slog.String("output_id", string(intent.OutputID)),
+			slog.Uint64("retired_output_generation", intent.Generation), slog.Uint64("retired_output_attempt", intent.Attempt))
+	}
+	m.config.Logger.LogAttrs(ctx, level, "session_operation", attrs...)
 }
 
 // cleanupRuntime сверяет точное намерение, ждёт физического завершения совпадающего локального

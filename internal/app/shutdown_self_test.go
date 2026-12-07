@@ -271,11 +271,35 @@ func TestShutdownUsesChatDeadlineAndKeepsStoreUntilChatJoins(t *testing.T) {
 // Проверяет независимую инициацию остановки GPU при зависшем менеджере и сохранение Store до позднего
 // завершения менеджера.
 func TestShutdownInitiatesIndependentOwnersAndRetainsShared(t *testing.T) {
+	// output накапливает фактический JSON запроса, неподтверждённого и завершённого ожидания.
+	output := &acceptanceLog{}
+	// sink предоставляет действующий журнал, err сообщает об отказе его создания.
+	sink, err := logging.New(logging.Config{}, output, output)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// a моделирует приложение с отдельными владельцами менеджера, GPU и общего хранилища.
-	a := &Application{gate: make(chan struct{}, 1), done: make(chan struct{})}
+	a := &Application{gate: make(chan struct{}, 1), done: make(chan struct{}), sink: sink}
 	a.gate <- struct{}{}
+	a.owners.logger = sharedOwner("logger", sink.Close)
 	// blocked удерживает остановку менеджера до проверки сохранности общих ресурсов.
 	blocked := make(chan struct{})
+	// releaseManager освобождает остановку после проверок либо при выходе по ошибке.
+	releaseManager := sync.OnceFunc(func() {
+		// Разрешает завершение задержанного владельца.
+		close(blocked)
+	})
+	t.Cleanup(func() {
+		// Присоединяет владельцев и закрывает журнал при раннем выходе из проверки.
+		releaseManager()
+		// cleanup задаёт отдельный срок остановки, cancel освобождает таймер.
+		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		// err сообщает об отказе завершения ресурсов теста.
+		if err := a.Shutdown(cleanup); err != nil {
+			t.Error(err)
+		}
+	})
 	// started подтверждает начало остановки заблокированного менеджера.
 	started := make(chan struct{})
 	a.owners.manager = &stopOwner{name: "manager", close: func(context.Context) stopResult {
@@ -316,17 +340,38 @@ func TestShutdownInitiatesIndependentOwnersAndRetainsShared(t *testing.T) {
 		t.Fatal("shared закрыт до join")
 	default:
 	}
-	close(blocked)
-	// ctx2 задаёт отдельную секунду для позднего завершения; stop освобождает таймер повторного
-	// ожидания.
+	// ctx2 задаёт отдельную секунду для чтения записи pending и позднего завершения; stop освобождает таймер.
 	ctx2, stop := context.WithTimeout(context.Background(), time.Second)
 	defer stop()
+	if a.shutdownLog == nil || !a.shutdownLog.wait(ctx2) {
+		t.Fatal("первая остановка не записала запрос и неподтверждённый итог")
+	}
+	// before содержит записи до освобождения владельца. Подтверждение ресурсов здесь было бы ложным.
+	before := applicationDiagnosticRecords(t, output, "application_shutdown", map[string]any{"operation": "shutdown"})
+	releaseManager()
+	if len(before) != 2 {
+		t.Fatalf("ожидание остановки потеряло запрос или неподтверждённый этап: %v", before)
+	}
+	// request и pending различают однократные записи запроса и неподтверждённого итога.
+	request, pending := before[0], before[1]
+	if request["stage"] != "request" {
+		request, pending = pending, request
+	}
+	if request["stage"] != "request" || pending["result"] != "pending" || pending["stage"] != "workers" ||
+		pending["level"] != "WARN" || pending["error"] == nil {
+		t.Fatalf("ожидание остановки потеряло незавершённый ресурс или причину: %v", before)
+	}
 	// err содержит результат повторной остановки после снятия блокировки менеджера.
 	if err := a.Shutdown(ctx2); err != nil {
 		t.Fatal(err)
 	}
-	if !isClosed(a.Done()) || !isClosed(sharedClosed) {
+	if !isClosed(a.Done()) || !isClosed(sharedClosed) || !isClosed(sink.Done()) {
 		t.Fatal("поздний join не завершил приложение")
+	}
+	// after сохраняет всю последовательность до окончательного закрытия журнала.
+	after := applicationDiagnosticRecords(t, output, "application_shutdown", map[string]any{"operation": "shutdown"})
+	if len(after) != 3 || after[2]["stage"] != "resources" || after[2]["result"] != "succeeded" || after[2]["level"] != "INFO" {
+		t.Fatalf("повторная остановка не записала единственный подтверждённый итог: %v", after)
 	}
 }
 

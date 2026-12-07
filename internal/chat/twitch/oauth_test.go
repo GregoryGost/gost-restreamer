@@ -1,10 +1,12 @@
 package twitch
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/http/httptest"
@@ -141,6 +143,10 @@ func TestDeviceOAuthWire(t *testing.T) {
 		}
 	})
 
+	// output получает подробный журнал локальных OAuth-запросов.
+	var output bytes.Buffer
+	adapter.logger = slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
 	// challenge содержит данные первого шага, а err сообщает об отказе этого запроса.
 	challenge, err := adapter.BeginDevice(t.Context(), testClientID)
 	if err != nil {
@@ -167,6 +173,7 @@ func TestDeviceOAuthWire(t *testing.T) {
 		!slices.Equal(credentials.Scopes, []string{"user:read:chat"}) || !credentials.ExpiresAt.Equal(testTime().Add(time.Hour)) {
 		t.Fatalf("Получен неожиданный набор полномочий %+v", credentials)
 	}
+	assertTwitchDeviceDiagnostics(t, output.Bytes(), deviceCode)
 }
 
 // TestDeviceOAuthPendingErrors проверяет типизацию ответов slow_down, expired_token и access_denied.

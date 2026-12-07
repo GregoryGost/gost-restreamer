@@ -2,6 +2,7 @@ package rtmp
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -244,6 +245,19 @@ func (s *Server) Handle(ctx context.Context, conn net.Conn) error {
 func (s *Server) handle(ctx context.Context, registered *obsConnection) (result error) {
 	// conn обозначает принятый сокет, через который обработчик ведёт обмен RTMP.
 	conn := registered.conn
+	// connectionID связывает записи одного сокета до назначения RuntimeLease.
+	var connectionID string
+	if s.opts.Logger != nil {
+		connectionID = rand.Text()
+	}
+	// startedAt, admissionAt и admittedAt сохраняют границы согласования для вывода после завершения
+	// сетевых шагов. Нулевое время допуска означает, что соединение не дошло до соответствующего этапа.
+	startedAt := time.Now()
+	var admissionAt, admittedAt time.Time
+	// handshakeLogged отмечает, что этапы уже записаны до начала медиапередачи.
+	handshakeLogged := false
+	// phase накапливает последний начатый этап, чтобы итог показывал место отказа.
+	phase := "handshake"
 	// streamID и sessionID накапливают известные идентификаторы для записи о завершении.
 	var streamID, sessionID core.ID
 	// lease хранит только успешно активированный допуск, чтобы при выходе отозвать ровно его.
@@ -301,7 +315,10 @@ func (s *Server) handle(ctx context.Context, registered *obsConnection) (result 
 			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("закрытие соединения OBS: %w", closeErr))
 		}
 		s.report(result)
-		s.logOBSConnection(reason, executionErr, cleanupErr, streamID, sessionID, leaseID)
+		if !handshakeLogged {
+			s.logOBSHandshake(ctx, connectionID, streamID, sessionID, startedAt, admissionAt, admittedAt)
+		}
+		s.logOBSConnection(reason, executionErr, cleanupErr, connectionID, phase, streamID, sessionID, leaseID)
 		s.mu.Lock()
 		registered.cancel()
 		delete(s.active, conn)
@@ -323,6 +340,7 @@ func (s *Server) handle(ctx context.Context, registered *obsConnection) (result 
 	if err = rc.Initialize(); err != nil {
 		return fmt.Errorf("RTMP Initialize: %w", err)
 	}
+	phase = "publish_request"
 	if err = rc.AcceptConn(); err != nil {
 		return fmt.Errorf("RTMP AcceptConn: %w", err)
 	}
@@ -350,6 +368,8 @@ func (s *Server) handle(ctx context.Context, registered *obsConnection) (result 
 	if err = conn.SetDeadline(wire.startupDeadline); err != nil {
 		return err
 	}
+	phase = "admission"
+	admissionAt = time.Now()
 	// session фиксирует разрешённый запуск; router принадлежит именно этому запуску.
 	session, router, err := s.admit(admissionCtx, streamID, key)
 	sessionID = session.ID
@@ -361,6 +381,8 @@ func (s *Server) handle(ctx context.Context, registered *obsConnection) (result 
 	if router == nil {
 		return core.ErrNotReady
 	}
+	admittedAt = time.Now()
+	phase = "publish_confirm"
 	if err = rc.AcceptAction(); err != nil {
 		return fmt.Errorf("RTMP AcceptAction: %w", err)
 	}
@@ -368,6 +390,7 @@ func (s *Server) handle(ctx context.Context, registered *obsConnection) (result 
 	adapter := publication{router: router, wire: wire}
 	// fence сохраняет точную идентичность разрешённой Session для повторной проверки при активации.
 	fence := core.RuntimeSessionFence{SessionID: session.ID, Incarnation: session.Incarnation, Lifecycle: session.Lifecycle}
+	phase = "activation"
 	lease, err = s.opts.Core.ActivateOBSFor(admissionCtx, fence, streamID, key, func(lease *core.RuntimeLease) (func(), error) {
 		// Создаёт источник маршрутизатора для выданного допуска OBS, связывает наблюдения с ID допуска и
 		// возвращает действие отзыва.
@@ -405,13 +428,20 @@ func (s *Server) handle(ctx context.Context, registered *obsConnection) (result 
 		case <-leaseWatchDone:
 		}
 	}()
+	phase = "media"
+	// err сохраняет исход снятия срока согласования до синхронного вывода событий.
+	err = conn.SetDeadline(time.Time{})
+	wire.startupDeadline = time.Time{}
+	s.logOBSHandshake(ctx, connectionID, streamID, sessionID, startedAt, admissionAt, admittedAt)
+	handshakeLogged = true
 	if s.opts.Logger != nil {
-		s.opts.Logger.Info("obs_publication", "component", "rtmp", "operation", "activate", "stream_id", streamID, "session_id", session.ID, "lease_id", lease.ID(), "url", rc.URL.String(), "publication_key", key)
+		s.opts.Logger.InfoContext(ctx, "obs_publication", "component", "rtmp", "operation", "activate",
+			"obs_connection_id", connectionID, "stream_id", streamID, "session_id", session.ID, "lease_id", lease.ID(),
+			"url", rc.URL.String(), "publication_key", key)
 	}
-	if err = conn.SetDeadline(time.Time{}); err != nil {
+	if err != nil {
 		return err
 	}
-	wire.startupDeadline = time.Time{}
 	for {
 		// msg содержит очередное типизированное сообщение RTMP. err сообщает об отказе чтения
 		// или разбора.

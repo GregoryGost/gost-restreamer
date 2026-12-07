@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"log/slog"
 	"time"
 
+	"github.com/GregoryGost/gost-restreamer/internal/chat/diagnostic"
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 )
 
@@ -138,6 +140,9 @@ func (m *Manager) authorizationWorker(request core.ChatAuthorizationRequest, own
 		if ok {
 			// Callback проверяет ключ под сетевым бюджетом, затем допускает запись под отдельным контекстом.
 			return func(ctx context.Context, attempt *chatAuthorizationAttempt) {
+				// flush выводит проверку после перехода попытки к конечному результату или подтверждённой записи.
+				ctx, flush := diagnostic.Stage(ctx)
+				defer flush()
 				// reason содержит безопасный результат проверки ключа, err прекращает попытку до записи.
 				reason, err := m.verifyYouTubeAuthorization(ctx, validator, request.Bundle.YouTube.APIKey)
 				if err != nil {
@@ -153,6 +158,9 @@ func (m *Manager) authorizationWorker(request core.ChatAuthorizationRequest, own
 		if ok {
 			// Callback сохраняет только набор, подтверждённый проверкой реквизитов приложения.
 			return func(ctx context.Context, attempt *chatAuthorizationAttempt) {
+				// flush выводит сетевой обмен и запись после фактического результата авторизации.
+				ctx, flush := diagnostic.Stage(ctx)
+				defer flush()
 				// bundle содержит проверенный набор, err определяет безопасную причину отказа.
 				bundle, err := m.verifyVKVideoLive(ctx, verifier, request.ClientID, request.ClientSecret)
 				if err != nil {
@@ -254,6 +262,7 @@ func (m *Manager) startAuthorization(ctx context.Context, attempt *chatAuthoriza
 	}
 	// verification ограничивает только внешнюю проверку, cancel прерывает её при отмене или завершении.
 	verification, cancel := context.WithDeadline(m.ctx, expires)
+	verification = authorizationDiagnostic(verification, attempt.view.AccountID, attempt.view.AttemptID)
 	attempt.cancel = cancel
 	attempt.view.ExpiresAt = expires
 	attempt.view.Cancelable = true
@@ -268,16 +277,32 @@ func (m *Manager) startAuthorization(ctx context.Context, attempt *chatAuthoriza
 
 // releaseAuthorization освобождает допуск после фактического завершения работы.
 // Неопубликованные записи удаляются сразу, опубликованные живут до forgetAt или вытеснения.
+// Для отмены или истечения срока опубликованной попытки записывает итог после освобождения реестра.
 func (m *Manager) releaseAuthorization(attempt *chatAuthorizationAttempt) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	attempt.running = false
 	if attempt.cancel == nil {
 		delete(m.authorizations, attempt.view.AttemptID)
+		m.mu.Unlock()
 		return
 	}
 	attempt.cancel()
 	attempt.cancel = nil
+	// state и provider описывают итог проверки. accountID и attemptID связывают журнал с попыткой.
+	state, provider := attempt.view.State, attempt.view.Provider
+	accountID, attemptID := attempt.view.AccountID, attempt.view.AttemptID
+	m.mu.Unlock()
+	if state != core.ChatAuthorizationCancelled && state != core.ChatAuthorizationExpired {
+		return
+	}
+	// ctx содержит идентификаторы уже закрытой попытки, даже если Manager останавливается.
+	ctx := authorizationDiagnostic(m.ctx, accountID, attemptID)
+	switch state {
+	case core.ChatAuthorizationCancelled:
+		diagnostic.Event(ctx, m.logger, slog.LevelInfo, "chat_authorization", provider, "authorize", slog.String("result", "canceled"), slog.String("reason", "canceled"))
+	case core.ChatAuthorizationExpired:
+		diagnostic.Event(ctx, m.logger, slog.LevelInfo, "chat_authorization", provider, "authorize", slog.String("result", "expired"), slog.String("reason", "timeout"))
+	}
 }
 
 // Authorization возвращает публичную проекцию, включая PENDING при неустановленном результате записи.
@@ -394,6 +419,8 @@ func (m *Manager) commitAuthorization(ctx context.Context, attempt *chatAuthoriz
 	// writeCtx ограничивает уже допущенное сохранение независимо от ожидания подтверждения.
 	writeCtx, cancel := context.WithTimeout(m.ctx, m.limits.HTTPTimeout)
 	defer cancel()
+	writeCtx = authorizationDiagnostic(writeCtx, request.AccountID, writeID)
+	writeCtx = diagnostic.ContinueStage(writeCtx, ctx)
 	// account содержит подтверждённую конфигурацию, err сохраняет различие между отказом и неизвестным исходом.
 	account, err := m.persistAuthorization(writeCtx, request, owner, bundle, writeID)
 
@@ -423,12 +450,22 @@ func (m *Manager) finishAuthorizationLocked(attempt *chatAuthorizationAttempt, s
 
 // persistAuthorization создаёт проверенный аккаунт либо заменяет полномочия через общий
 // CredentialOwner. Подтверждённая замена отзывает прежнее чтение до возврата.
-func (m *Manager) persistAuthorization(ctx context.Context, request core.ChatAuthorizationRequest, owner *CredentialOwner, bundle core.ChatCredentialBundle, writeID core.ID) (core.ChatAccount, error) {
+func (m *Manager) persistAuthorization(ctx context.Context, request core.ChatAuthorizationRequest, owner *CredentialOwner, bundle core.ChatCredentialBundle, writeID core.ID) (account core.ChatAccount, err error) {
+	// Запись результата выполняется после возврата CAS и сверки. При создании account содержит
+	// присвоенный ID только после подтверждения согласованного результата.
+	defer func() {
+		if account.ID != "" && request.AccountID == "" {
+			ctx = diagnostic.With(ctx, slog.String("account_id", string(account.ID)))
+		}
+		// level, result и reason различают подтверждение, отмену и отказ записи.
+		level, result, reason := chatFailure(err, string(core.ChatReasonConfiguration))
+		diagnostic.Event(ctx, m.logger, level, "chat_credentials_commit", request.Provider, "authorize",
+			slog.String("result", result), slog.String("reason", reason), slog.String("credential_write_id", string(writeID)))
+	}()
 	if request.AccountID == "" {
 		return m.createVerifiedChatAccount(ctx, core.ChatAccount{Provider: request.Provider, Name: request.Name}, bundle, writeID)
 	}
-	// account содержит подтверждённую конфигурацию, err передаёт итог проверки и CAS.
-	_, account, err := owner.replace(ctx, m, request.AccountID, request.Provider, bundle, writeID, request.ExpectedRevision)
+	_, account, err = owner.replace(ctx, m, request.AccountID, request.Provider, bundle, writeID, request.ExpectedRevision)
 	return account, err
 }
 

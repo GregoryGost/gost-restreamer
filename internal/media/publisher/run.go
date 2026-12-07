@@ -63,9 +63,17 @@ func (p *Publisher) observe(ctx context.Context, state core.OutputState, reason 
 	}
 	p.mu.Lock()
 	p.state, p.failure = state, reason
+	// attempt сохраняет номер действующей сетевой попытки для уже наблюдаемого состояния.
+	attempt := p.metrics.Attempts
 	p.mu.Unlock()
 	if p.options.Logger != nil {
-		p.options.Logger.Info("publisher_state", "operation", "observe", "state", state, "reason", reason)
+		// attrs содержит состояние и причину. CONNECTING также появляется до счётчика новой
+		// попытки, поэтому номер для этого состояния присваивается событию начала ниже.
+		attrs := []any{"operation", "observe", "state", state, "reason", reason}
+		if state != core.OutputConnecting && attempt != 0 {
+			attrs = append(attrs, "network_attempt", attempt)
+		}
+		p.options.Logger.InfoContext(ctx, "publisher_state", attrs...)
 	}
 	return nil
 }
@@ -86,7 +94,12 @@ func (p *Publisher) loop(ctx context.Context) error {
 		}
 		p.mu.Lock()
 		saturate(&p.metrics.Attempts, 1, &p.metrics.Saturated)
+		// attempt содержит номер только что допущенной сетевой попытки для диагностики.
+		attempt := p.metrics.Attempts
 		p.mu.Unlock()
+		if p.options.Logger != nil {
+			p.options.Logger.DebugContext(ctx, "publisher_attempt", "operation", "publish", "outcome", "started", "network_attempt", attempt)
+		}
 		// ready показывает фактическую передачу обеих дорожек за попытку; err сохраняет исход
 		// попытки и публикации состояния повтора.
 		ready, err := p.attempt(ctx)
@@ -97,7 +110,8 @@ func (p *Publisher) loop(ctx context.Context) error {
 			return nil
 		}
 		if p.options.Logger != nil {
-			p.options.Logger.Error("publisher_attempt", "operation", "publish", "ready", ready, "error", err)
+			p.options.Logger.ErrorContext(ctx, "publisher_attempt", "operation", "publish", "outcome", "failed",
+				"network_attempt", attempt, "ready", ready, "error", err)
 		}
 		if terminal(err) {
 			_ = p.observe(ctx, core.OutputFailed, failureFor(err))
@@ -166,6 +180,8 @@ func (p *Publisher) attempt(ctx context.Context) (ready bool, result error) {
 	options.OnACKAnomaly = p.noteACKAnomaly
 	p.mu.Lock()
 	p.metrics.WireBufferBytes = options.Limits.MaxRetainedBytes
+	// attempt сохраняет номер текущей сетевой попытки для ошибок после открытия транспорта.
+	attempt := p.metrics.Attempts
 	p.mu.Unlock()
 	defer func() {
 		// Сбрасывает логический учёт буфера транспорта при любом завершении попытки.
@@ -192,7 +208,8 @@ func (p *Publisher) attempt(ctx context.Context) (ready bool, result error) {
 		if terminal(result) {
 			if ctx.Err() == nil {
 				if p.options.Logger != nil {
-					p.options.Logger.Error("publisher_failure", "operation", "publish", "error", result)
+					p.options.Logger.ErrorContext(ctx, "publisher_failure", "operation", "publish",
+						"network_attempt", attempt, "error", result)
 				}
 				_ = p.observe(ctx, core.OutputFailed, failureFor(result))
 			}

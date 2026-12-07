@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 
@@ -223,11 +224,23 @@ func (a *Application) ShutdownWithError(ctx context.Context, failure error) erro
 	if isClosed(a.done) {
 		return errors.Join(a.errors...)
 	}
-	if failure != nil && a.sink != nil && a.owners.logger != nil && a.owners.logger.current == nil && a.failureLog == nil {
-		a.failureLog = startOperation(func() stopResult {
+	if a.shutdownLog == nil {
+		a.logShutdown(ctx, "request", "started", slog.LevelInfo, nil)
+	}
+	if failure != nil && !a.shutdownCauseLogged {
+		// stage хранит точную границу частичного запуска, либо обслуживание после готовности.
+		stage := a.startupStage
+		// operationName указывает, отказал запуск или уже начатое обслуживание.
+		operationName := "serve"
+		if stage != "" {
+			operationName = "startup"
+		}
+		a.shutdownCauseLogged = a.appendShutdownLog(func() {
 			// Пишет причину остановки в журнал и подтверждает возврат вызова.
-			a.sink.Logger().Error("application_error", "error", failure)
-			return stopResult{joined: true}
+			// result классифицирует причину, а уровень существующего события об ошибке сохраняется.
+			_, result := lifecycleResult(failure)
+			a.sink.Logger().ErrorContext(ctx, "application_error", "component", "app", "operation", operationName,
+				"stage", stage, "result", result, "error", failure)
 		})
 	}
 	// Все независимые владельцы получают сигнал остановки до ожидания первого результата.
@@ -262,19 +275,29 @@ func (a *Application) ShutdownWithError(ctx context.Context, failure error) erro
 		}
 	}
 	if !joined {
-		return errors.Join(errors.Join(a.errors...), ErrPending, ctx.Err(), chatErr)
+		return a.shutdownPending(ctx, "workers", chatErr)
 	}
 	if !a.waitOwners(ctx, a.owners.registry, a.owners.files) {
-		return errors.Join(errors.Join(a.errors...), ErrPending, ctx.Err())
+		return a.shutdownPending(ctx, "shared_resources", nil)
 	}
 	if !a.waitOwners(ctx, a.owners.store) {
-		return errors.Join(errors.Join(a.errors...), ErrPending, ctx.Err())
+		return a.shutdownPending(ctx, "store", nil)
 	}
-	// op содержит незавершённую стартовую запись или единственную запись причины остановки.
-	for _, op := range []*operation{a.startupLog, a.failureLog} {
+	// op содержит стартовую запись либо последнюю промежуточную запись остановки.
+	for _, op := range []*operation{a.startupLog, a.shutdownLog} {
 		if op != nil && !op.wait(ctx) {
 			return errors.Join(errors.Join(a.errors...), ErrPending, ctx.Err())
 		}
+	}
+	if !a.shutdownResultLogged {
+		// failure объединяет ошибки завершившихся владельцев, сохранённые к закрытию хранилища.
+		failure := errors.Join(a.errors...)
+		// level и result описывают итог освобождения ресурсов. Закрытие самого журнала ещё предстоит.
+		level, result := lifecycleResult(failure)
+		a.shutdownResultLogged = a.logShutdown(ctx, "resources", result, level, failure)
+	}
+	if a.shutdownLog != nil && !a.shutdownLog.wait(ctx) {
+		return errors.Join(errors.Join(a.errors...), ErrPending, ctx.Err())
 	}
 	if !a.waitOwners(ctx, a.owners.logger) {
 		return errors.Join(errors.Join(a.errors...), ErrPending, ctx.Err())

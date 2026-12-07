@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math/big"
 	"net"
@@ -463,11 +462,37 @@ func TestStreamListLogsEveryReceivedMessage(t *testing.T) {
 			if !ok || retry.ResumeToken != "next" || len(sink.messages) != 1 || sink.messages[0].ProviderMessageID != "public" {
 				t.Fatalf("Журналирование изменило доставку сообщений: %v, %v", err, sink.messages)
 			}
+			assertYouTubeStreamDiagnostics(t, output.Bytes(), level)
+			// records читает все строки JSON. receivedMessages сохраняет только входящие сообщения в исходном порядке.
+			records := json.NewDecoder(&output)
+			var receivedMessages []json.RawMessage
+			for records.More() {
+				// wire содержит исходную строку, err сообщает о повреждении JSON-журнала.
+				var wire json.RawMessage
+				if err := records.Decode(&wire); err != nil {
+					t.Fatal(err)
+				}
+				// event отделяет сообщения чата от диагностики соединений и запросов.
+				var event struct {
+					// Name содержит имя события, записанное обработчиком JSON.
+					Name string `json:"msg"`
+				}
+				// err сообщает, что строка журнала не содержит читаемого имени события.
+				if err := json.Unmarshal(wire, &event); err != nil {
+					t.Fatal(err)
+				}
+				if event.Name == "chat_message_received" {
+					receivedMessages = append(receivedMessages, wire)
+				}
+			}
 			if level == slog.LevelInfo {
-				if output.Len() != 0 {
+				if len(receivedMessages) != 0 {
 					t.Fatal("Записи о сообщениях появились при уровне INFO")
 				}
 				return
+			}
+			if len(receivedMessages) != 3 {
+				t.Fatalf("Получено %d записей о сообщениях вместо 3", len(receivedMessages))
 			}
 			// method и schemaErr дают схему декодирования сохранённого LiveChatMessage.
 			method, schemaErr := loadStreamSchema()
@@ -476,8 +501,6 @@ func TestStreamListLogsEveryReceivedMessage(t *testing.T) {
 			}
 			// itemSchema описывает единичное сообщение, которое приходит в поле items пакета.
 			itemSchema := method.Output().Fields().ByNumber(1007).Message()
-			// records читает фактические строки журналирования, сохраняя поля каждой записи.
-			records := json.NewDecoder(&output)
 			// index соответствует позиции записи, wire содержит отправленный сервером эталон protobuf.
 			for index, wire := range [][]byte{public, silent, poll} {
 				// record принимает поля корреляции и обратимое представление сообщения из журнала.
@@ -500,7 +523,7 @@ func TestStreamListLogsEveryReceivedMessage(t *testing.T) {
 					} `json:"payload"`
 				}
 				// decodeErr означает, что ожидаемая запись не поступила либо не читается.
-				if decodeErr := records.Decode(&record); decodeErr != nil {
+				if decodeErr := json.Unmarshal(receivedMessages[index], &record); decodeErr != nil {
 					t.Fatal(decodeErr)
 				}
 				if record.Event != "chat_message_received" || record.Level != "DEBUG" || record.Provider != core.ChatYouTube ||
@@ -513,12 +536,6 @@ func TestStreamListLogsEveryReceivedMessage(t *testing.T) {
 				if proto.Unmarshal(record.Payload.Bytes, received) != nil || proto.Unmarshal(wire, expected) != nil || !proto.Equal(received, expected) {
 					t.Fatalf("Запись %d не сохранила содержимое исходного protobuf", index)
 				}
-			}
-			// extra позволяет обнаружить записи о служебном пустом пакете.
-			var extra map[string]any
-			// decodeErr равен EOF после трёх ожидаемых записей.
-			if decodeErr := records.Decode(&extra); !errors.Is(decodeErr, io.EOF) {
-				t.Fatalf("Лишняя запись журнала: %v, %v", extra, decodeErr)
 			}
 		})
 	}

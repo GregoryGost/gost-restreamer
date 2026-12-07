@@ -2,8 +2,10 @@ package chat
 
 import (
 	"context"
+	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/GregoryGost/gost-restreamer/internal/core"
@@ -27,6 +29,10 @@ type Manager struct {
 	// limits задаёт неизменяемые бюджеты. adapters индексирует фиксированные адаптеры по платформе.
 	limits   core.ChatLimits
 	adapters map[core.ChatProvider]core.ChatAdapterPort
+	// logger принимает события жизненного цикла. Без журнала Manager работает в прежнем режиме.
+	logger *slog.Logger
+	// diagnosticAttempt нумерует попытки чтения и обнаружения в пределах экземпляра Manager.
+	diagnosticAttempt atomic.Uint64
 	// credentials делегирует чтение полномочий. ownedCredentials закрывается только при внутреннем создании.
 	credentials      CredentialReader
 	ownedCredentials *CredentialOwner
@@ -131,6 +137,12 @@ type managedSource struct {
 // По умолчанию Manager создаёт владельца полномочий и передаёт ему проверку и ротацию
 // токенов зарегистрированных адаптеров Twitch и VK Видео Live.
 func New(ctx context.Context, service *core.Service, store core.UnitOfWork, limits core.ChatLimits, adapters []core.ChatAdapterPort, credentials ...CredentialReader) (*Manager, error) {
+	return NewWithLogger(ctx, service, store, limits, adapters, nil, credentials...)
+}
+
+// NewWithLogger создаёт Manager и запускает сверку с журналом приложения logger. Nil отключает
+// журналирование Manager. Остальные параметры имеют тот же контракт владения, что и у New.
+func NewWithLogger(ctx context.Context, service *core.Service, store core.UnitOfWork, limits core.ChatLimits, adapters []core.ChatAdapterPort, logger *slog.Logger, credentials ...CredentialReader) (*Manager, error) {
 	if ctx == nil || service == nil || store == nil || limits.Validate() != nil || len(credentials) > 1 {
 		return nil, core.ErrInvalid
 	}
@@ -178,6 +190,7 @@ func New(ctx context.Context, service *core.Service, store core.UnitOfWork, limi
 			return nil, err
 		}
 		owner.refreshVK = vkVideoLiveCredentialRefresh(byProvider[core.ChatVKVideoLive], httpSlots, limits.HTTPTimeout)
+		owner.logger = logger
 		reader = owner
 	}
 	// workerCtx и cancel ограничивают срок фоновых работ родительским контекстом.
@@ -185,7 +198,7 @@ func New(ctx context.Context, service *core.Service, store core.UnitOfWork, limi
 	// m удерживает реестр RAM и конечные слоты операций.
 	m := &Manager{
 		ctx: workerCtx, cancel: cancel, service: service, store: store, credentials: reader, ownedCredentials: owner,
-		limits: limits, adapters: byProvider, sessions: make(map[core.ID]*managedSession), readers: make(map[managedReaderKey]*managedReader),
+		limits: limits, adapters: byProvider, logger: logger, sessions: make(map[core.ID]*managedSession), readers: make(map[managedReaderKey]*managedReader),
 		testFeeds: make(map[core.ID]*managedTestFeed), testMutation: make(chan struct{}, 1), waitingClears: make(map[core.ID]waitingChatClear),
 		connections: make(chan struct{}, limits.Connections), authorizations: make(map[core.ID]*chatAuthorizationAttempt),
 		wake: make(chan struct{}, 1), changed: make(chan struct{}), topologyChanged: make(chan struct{}), mutation: make(chan struct{}, 1),

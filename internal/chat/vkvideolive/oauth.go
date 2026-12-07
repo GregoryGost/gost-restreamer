@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GregoryGost/gost-restreamer/internal/chat/diagnostic"
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 )
 
@@ -40,6 +41,9 @@ func (a *Adapter) VerifyCredentials(ctx context.Context, clientID, clientSecret 
 		!validRequiredText(clientSecret, core.ChatCredentialBytes) || uint64(len(clientID)+len(clientSecret)) > a.limits.CredentialBytes {
 		return core.VKVideoLiveChatCredentials{}, core.ErrInvalid
 	}
+	// flush выводит выдачу и проверку токена после всех действий под общим сроком.
+	ctx, flush := diagnostic.Stage(ctx)
+	defer flush()
 	// operation ограничивает выдачу и проверку одним сроком, cancel освобождает таймер.
 	operation, cancel := context.WithTimeout(ctx, a.limits.HTTPTimeout)
 	defer cancel()
@@ -53,11 +57,12 @@ func (a *Adapter) VerifyCredentials(ctx context.Context, clientID, clientSecret 
 	// lifetime содержит допустимый относительный срок. Ноль соответствует отсутствующему expires_in.
 	lifetime, err := grantLifetime(grant.ExpiresIn)
 	if err != nil {
+		a.logDevAPIResponseFailure(operation, "oauth.issue", "invalid_token_lifetime")
 		return core.VKVideoLiveChatCredentials{}, err
 	}
 
 	// result содержит ответ проверки токена, err сообщает об отмене либо неполном ответе.
-	result, err := a.bearerGET(operation, "/v1/token", "", grant.AccessToken)
+	result, err := a.bearerGET(operation, "devapi.token", "/v1/token", "", grant.AccessToken)
 	if operation.Err() != nil {
 		return core.VKVideoLiveChatCredentials{}, operation.Err()
 	}
@@ -68,11 +73,13 @@ func (a *Adapter) VerifyCredentials(ctx context.Context, clientID, clientSecret 
 	// envelope должен подтвердить, что выданный токен принадлежит приложению.
 	var envelope devEnvelope[tokenInfo]
 	if json.Unmarshal(result.body, &envelope) != nil || envelope.Data == nil || len(envelope.Error) != 0 || envelope.Data.Type != "application" {
+		a.logDevAPIResponseFailure(operation, "devapi.token", "unconfirmed_application_token")
 		return core.VKVideoLiveChatCredentials{}, core.ErrNotReady
 	}
 	// expiresAt хранит проверенный срок в точности ChatCredentialBundle независимо от времени ответа DevAPI.
 	expiresAt, err := verifiedExpiry(envelope.Data.ExpiredAt, lifetime, startedAt, a.now())
 	if err != nil {
+		a.logDevAPIResponseFailure(operation, "devapi.token", "unusable_token_expiry")
 		return core.VKVideoLiveChatCredentials{}, err
 	}
 	// credentials связывает исходные реквизиты и проверенный результат выдачи для одного сохранения.
@@ -82,11 +89,13 @@ func (a *Adapter) VerifyCredentials(ctx context.Context, clientID, clientSecret 
 	// bundle позволяет применить тот же закрытый контракт и бюджет, что у CredentialOwner.
 	bundle := core.ChatCredentialBundle{VKVideoLive: &credentials}
 	if bundle.Validate(core.ChatVKVideoLive) != nil {
+		a.logDevAPIResponseFailure(operation, "devapi.token", "invalid_credential_bundle")
 		return core.VKVideoLiveChatCredentials{}, core.ErrNotReady
 	}
 	// encoded учитывает экранирование и служебные поля полного сохраняемого набора. err сообщает об ошибке кодирования.
 	encoded, err := json.Marshal(bundle)
 	if err != nil || uint64(len(encoded)) > a.limits.CredentialBytes {
+		a.logDevAPIResponseFailure(operation, "devapi.token", "credential_bundle_exceeds_budget_or_cannot_be_encoded")
 		return core.VKVideoLiveChatCredentials{}, core.ErrNotReady
 	}
 	return credentials, nil
@@ -95,15 +104,17 @@ func (a *Adapter) VerifyCredentials(ctx context.Context, clientID, clientSecret 
 // issueToken отправляет clientID и clientSecret только в Basic-заголовке фиксированного
 // запроса client_credentials. ctx ограничивает работу временем операции владельца.
 func (a *Adapter) issueToken(ctx context.Context, clientID, clientSecret string) (oauthGrant, error) {
+	// form содержит точное тело запроса выдачи. Реквизиты остаются в заголовке Basic.
+	const form = "grant_type=client_credentials"
 	// request описывает POST выдачи. err сообщает об отказе создания запроса.
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, a.oauthBase+"/oauth/server/token", strings.NewReader("grant_type=client_credentials"))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, a.oauthBase+"/oauth/server/token", strings.NewReader(form))
 	if err != nil {
 		return oauthGrant{}, core.ErrNotReady
 	}
 	request.SetBasicAuth(clientID, clientSecret)
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	// result содержит исход HTTP. err сообщает о неполном ответе или отмене.
-	result, err := a.readHTTP(request)
+	result, err := a.readHTTP(request, "oauth.issue", []byte(form))
 	if ctx.Err() != nil {
 		return oauthGrant{}, ctx.Err()
 	}
@@ -120,6 +131,7 @@ func (a *Adapter) issueToken(ctx context.Context, clientID, clientSecret string)
 	var grant oauthGrant
 	if json.Unmarshal(result.body, &grant) != nil || len(grant.Error) != 0 || !validBearer(grant.AccessToken) ||
 		!strings.EqualFold(grant.TokenType, "Bearer") {
+		a.logDevAPIResponseFailure(ctx, "oauth.issue", "unusable_oauth_grant")
 		return oauthGrant{}, core.ErrNotReady
 	}
 	return grant, nil

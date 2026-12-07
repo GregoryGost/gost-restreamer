@@ -3,10 +3,12 @@ package twitch
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
 
+	"github.com/GregoryGost/gost-restreamer/internal/chat/diagnostic"
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 	"github.com/coder/websocket"
 )
@@ -58,12 +60,19 @@ func (a *Adapter) Read(ctx context.Context, req core.ChatReadRequest, sink core.
 		req.Credentials.Bundle.Validate(core.ChatTwitch) != nil {
 		return finishEventSub(ctx, req, sink, eventSubFailure{state: core.ChatAuthRequired, reason: core.ChatReasonCredentials})
 	}
+	if a.logger != nil {
+		ctx = diagnostic.With(ctx, slog.String("stream_id", string(req.StreamID)), slog.String("session_id", string(req.Key.Session.SessionID)),
+			slog.String("account_id", string(req.Key.AccountID)), slog.String("channel_id", req.Key.ChannelID))
+	}
 	// credentials содержит начальный набор, полученный Manager перед открытием сокета.
 	credentials := req.Credentials.Bundle.Twitch
 	// condition привязывает подписку к настроенному чату и подтверждённому пользователю.
 	condition := eventSubCondition{BroadcasterID: req.Key.ChannelID, ReaderID: credentials.UserID}
+	// observed связывает Upgrade, приветствие и Helix. flush выводит их после принятия или отклонения подписки.
+	observed, flush := diagnostic.Stage(ctx)
+	defer flush()
 	// opening и stopOpening ограничивают соединение и первое приветствие.
-	opening, stopOpening := context.WithTimeout(ctx, a.limits.ConnectTimeout)
+	opening, stopOpening := context.WithTimeout(observed, a.limits.ConnectTimeout)
 	// conn и session описывают первый сокет, failure содержит безопасную причину отказа.
 	conn, session, failure := a.openEventSub(opening, req, a.socketURL)
 	stopOpening()
@@ -74,24 +83,25 @@ func (a *Adapter) Read(ctx context.Context, req core.ChatReadRequest, sink core.
 	// socket начинает принимать кадры и отвечать на Ping до завершения Helix.
 	socket := a.startEventSubSocket(ctx, req, conn, session)
 	// subscribeCtx и stopSubscribe ограничивают запрос, включая ожидание HTTP-слота.
-	subscribeCtx, stopSubscribe := context.WithDeadline(ctx, socket.welcomeAt.Add(socket.keepalive))
+	subscribeCtx, stopSubscribe := context.WithDeadline(observed, socket.welcomeAt.Add(socket.keepalive))
 	// subscription устанавливает точную идентичность. failure и status описывают ответ Helix.
 	subscription, failure, status := a.subscribeEventSub(subscribeCtx, req, session.ID, condition, credentials)
 	stopSubscribe()
 	if failure.state != "" {
 		socket.stop()
 		// err передаёт отмену или отзыв попытки владельцем полномочий.
-		failure, err := a.subscriptionAuthorization(ctx, req, status, failure)
+		failure, err := a.subscriptionAuthorization(observed, req, status, failure)
 		if err != nil {
 			return err
 		}
 		return finishEventSub(ctx, req, sink, failure)
 	}
 	// err показывает, подтвердил ли sink активность точного worker token.
-	if err := sink.Status(ctx, req.Token, core.ChatConnected, core.ChatReasonNone); err != nil {
+	if err := sink.Status(observed, req.Token, core.ChatConnected, core.ChatReasonNone); err != nil {
 		socket.stop()
 		return err
 	}
+	flush()
 	// err отделяет отмену или отказ sink от классифицированной upstream-потери.
 	failure, err := a.readSubscribed(ctx, req, sink, socket, subscription, validationDue)
 	if err != nil {
@@ -130,6 +140,8 @@ type eventSubPacket struct {
 	frame eventSubFrame
 	// reason отличает последний отказ чтения от успешно разобранного кадра.
 	reason core.ChatReason
+	// cause содержит исходную ошибку кадра для местного журнала разрыва.
+	cause error
 	// observedAt позволяет сопоставить отказ старого сокета с подтверждением нового.
 	observedAt time.Time
 }
@@ -167,10 +179,10 @@ func (a *Adapter) startEventSubSocket(parent context.Context, req core.ChatReadR
 		defer close(done)
 		defer close(frames)
 		for ctx.Err() == nil {
-			// frame содержит один проверенный конверт. reason завершает цикл при отказе чтения.
-			frame, reason := a.readEventSubFrame(ctx, req, conn, a.limits.UpstreamMessageBytes)
+			// frame содержит проверенный конверт. reason завершает цикл при отказе, cause уточняет отказ в журнале.
+			frame, reason, _, cause := a.readEventSubFrame(ctx, req, conn, a.limits.UpstreamMessageBytes)
 			select {
-			case frames <- eventSubPacket{frame: frame, reason: reason, observedAt: time.Now()}:
+			case frames <- eventSubPacket{frame: frame, reason: reason, cause: cause, observedAt: time.Now()}:
 			case <-ctx.Done():
 				return
 			}
@@ -203,6 +215,10 @@ type eventSubHandover struct {
 	release func()
 	// failure содержит безопасное объяснение неудавшегося переноса.
 	failure eventSubFailure
+	// observed передаёт снимок начала переноса и рукопожатия принимающей горутине.
+	observed context.Context
+	// flush выводит снимок после принятия сокета или его освобождения при отказе.
+	flush func()
 }
 
 // discard закрывает подготовленный сокет и отдаёт дополнительный слот, если
@@ -245,19 +261,45 @@ func (a *Adapter) openHandover(grace context.Context, req core.ChatReadRequest, 
 // readSubscribed читает подтверждённую подписку. Только эта горутина вызывает
 // sink. Пока готовится замена сокета или проверяются полномочия, старый сокет
 // продолжает получать уведомления. Все принадлежащие попытке работы
-// останавливаются до возврата безопасного исхода. validationDue учитывает
-// время, уже проведённое в начальном рукопожатии и запросе подписки.
+// останавливаются до возврата безопасного исхода. Работник выводит журнал
+// проверки OAuth вне окна переноса. Во время переноса цикл сохраняет
+// завершённые проверки до исхода замены сокета.
+// validationDue учитывает время начального рукопожатия и запроса подписки.
 func (a *Adapter) readSubscribed(ctx context.Context, req core.ChatReadRequest, sink core.ChatAdapterSink, socket *eventSubSocket, subscription eventSubSubscription, validationDue time.Time) (eventSubFailure, error) {
 	// working передаёт отмену переносу сокета и проверке токенов.
 	// cancel отменяет их контекст при выходе из readSubscribed.
 	working, cancel := context.WithCancel(ctx)
 	// workers ждёт запущенные в этом чтении операции и освобождение дополнительного слота.
 	var workers sync.WaitGroup
+	// finishTransfer выводит наблюдения о неудачном переносе после закрытия окна переноса и освобождения сокетов.
+	var finishTransfer func()
+	// graceObserved принимает записи основного цикла во время переноса. Снимок рукопожатия
+	// принадлежит другой горутине до передачи результата, поэтому сюда она не пишет.
+	graceObserved := ctx
+	// flushGrace выводит записи основного цикла после решения о переносе и освобождения слота.
+	var flushGrace func()
+	// graceChecks хранит завершённые снимки OAuth до исхода текущего переноса.
+	var graceChecks []func()
+	// flushChecks передаёт журналу снимки завершившегося переноса в порядке получения.
+	flushChecks := func() {
+		// flush выводит наблюдения одной завершённой проверки OAuth.
+		for _, flush := range graceChecks {
+			flush()
+		}
+		graceChecks = nil
+	}
 	// Функция завершает вспомогательные работы и последний используемый сокет.
 	defer func() {
 		cancel()
 		socket.stop()
 		workers.Wait()
+		if finishTransfer != nil {
+			finishTransfer()
+		}
+		if flushGrace != nil {
+			flushGrace()
+		}
+		flushChecks()
 	}()
 
 	// idle начинает окно тишины после подтверждения подписки и допуска к обработке кадров.
@@ -288,8 +330,24 @@ func (a *Adapter) readSubscribed(ctx context.Context, req core.ChatReadRequest, 
 	// validationTimer задаёт следующую проверку OAuth. validationAt выключается на время запроса.
 	var validationTimer *time.Timer
 	var validationAt <-chan time.Time
-	// validated получает итог текущего запроса владельцу OAuth.
-	var validated <-chan error
+	// credentialValidation передаёт ошибку проверки и рассчитанный для журнала срок повтора.
+	type credentialValidation struct {
+		// err содержит итог обращения к владельцу полномочий.
+		err error
+		// delay содержит backoff с учётом Retry-After Twitch для временного отказа.
+		delay time.Duration
+	}
+	// validated передаёт основному циклу итог проверки учётной записи.
+	var validated <-chan credentialValidation
+	// credentialCheckLog передаёт законченный снимок проверки для выбора владельца вывода.
+	type credentialCheckLog struct {
+		// flush выводит обмен HTTP, его прикладной результат и возможный повтор.
+		flush func()
+		// writeNow сообщает, должен ли работник вывести наблюдение сразу.
+		writeNow chan bool
+	}
+	// checkLogs связывает текущего работника с циклом, владеющим окном переноса.
+	checkLogs := make(chan credentialCheckLog)
 	// validationStarted задаёт начало проверки для расчёта следующего срока.
 	var validationStarted time.Time
 	if req.RefreshCredentials != nil && a.validationInterval > 0 {
@@ -305,40 +363,79 @@ func (a *Adapter) readSubscribed(ctx context.Context, req core.ChatReadRequest, 
 		case <-ctx.Done():
 			return eventSubFailure{}, ctx.Err()
 		case <-idleAt:
+			a.logEventSubDisconnect(ctx, subscription, end.reason, errors.New("EventSub keepalive timeout"))
 			return end, nil
 		case <-closeAt:
+			a.logEventSubDisconnect(graceObserved, subscription, end.reason, errors.New("EventSub reconnect grace period expired"))
 			return end, nil
 		case <-validationAt:
-			// result передаёт только ошибку периодической проверки, без полномочий.
-			result := make(chan error, 1)
+			// result передаёт ошибку проверки и минимальный срок повтора без самих полномочий.
+			result := make(chan credentialValidation, 1)
 			validationStarted = time.Now()
+			// backoffSnapshot сохраняет базовую задержку текущей проверки, providerSessionID
+			// связывает результат с действовавшим на её старте сокетом.
+			backoffSnapshot := validationBackoff
+			providerSessionID := subscription.Transport.SessionID
 			// Функция сверяет набор через владельца аккаунта и возвращает итог в канал.
 			workers.Go(func() {
-				result <- a.checkReaderCredentials(working, req)
+				// observed собирает весь обмен одной проверки, flush передаёт накопленный снимок журналу.
+				observed, flush := diagnostic.Stage(working)
+				// err содержит ответ владельца аккаунта, а delay учитывает backoff и Retry-After.
+				err := a.checkReaderCredentials(observed, req)
+				delay := time.Duration(0)
+				if err != nil {
+					delay = backoffSnapshot
+					// retry задаёт дополнительный нижний предел Twitch, если он распознан.
+					var retry *core.ChatReadRetry
+					if errors.As(err, &retry) {
+						delay = max(delay, retry.RetryAfter)
+					}
+					if !errors.Is(err, core.ErrInvalid) && !errors.Is(err, core.ErrStale) && working.Err() == nil {
+						diagnostic.Event(observed, a.logger, slog.LevelDebug, "chat_provider_retry", a.Provider(), "oauth.validate",
+							slog.String("provider_session_id", providerSessionID),
+							slog.Float64("retry_in_ms", float64(delay)/float64(time.Millisecond)), slog.String("error", err.Error()))
+					}
+				}
+				// note предлагает циклу завершённый снимок до его передачи общему журналу.
+				note := credentialCheckLog{flush: flush, writeNow: make(chan bool, 1)}
+				select {
+				case checkLogs <- note:
+					// После принятия note цикл сразу подтверждает владельца вывода без обращения к журналу.
+					if <-note.writeNow {
+						flush()
+					}
+				case <-working.Done():
+					flush()
+				}
+				result <- credentialValidation{err: err, delay: delay}
 			})
 			validationAt = nil
 			validated = result
-		// err содержит безопасный результат проверки текущего аккаунта.
-		case err := <-validated:
+		// note передаёт завершённый снимок проверки вместе с правом его вывода во время переноса.
+		case note := <-checkLogs:
+			if closeAt != nil {
+				graceChecks = append(graceChecks, note.flush)
+			}
+			note.writeNow <- closeAt == nil
+
+		// result содержит безопасный результат проверки текущего аккаунта и срок повтора.
+		case result := <-validated:
 			validated = nil
-			if errors.Is(err, core.ErrInvalid) {
+			if errors.Is(result.err, core.ErrInvalid) {
 				return eventSubFailure{state: core.ChatAuthRequired, reason: core.ChatReasonCredentials}, nil
 			}
-			if errors.Is(err, core.ErrStale) {
-				return eventSubFailure{}, err
+			if errors.Is(result.err, core.ErrStale) {
+				return eventSubFailure{}, result.err
 			}
-			// delay ограничивает частоту повторной проверки при временном отказе владельца.
-			delay := time.Until(validationStarted.Add(a.validationInterval))
-			if err == nil {
+			// delay задаёт следующий срок для проверки после результата текущего запроса.
+			delay := result.delay
+			if result.err == nil {
+				// Успешная проверка сохраняет период от её исходного срока.
+				delay = time.Until(validationStarted.Add(a.validationInterval))
 				validationBackoff = a.limits.ReconnectMinBackoff
 			} else {
-				delay = validationBackoff
+				// Backoff растёт при каждом временном отказе до установленного предела.
 				validationBackoff += min(validationBackoff, a.limits.ReconnectMaxBackoff-validationBackoff)
-				// retry может содержать более долгий срок, указанный Twitch.
-				var retry *core.ChatReadRetry
-				if errors.As(err, &retry) {
-					delay = max(delay, retry.RetryAfter)
-				}
 			}
 			validationTimer.Reset(delay)
 			validationAt = validationTimer.C
@@ -346,9 +443,13 @@ func (a *Adapter) readSubscribed(ctx context.Context, req core.ChatReadRequest, 
 		// next приносит успешно перенесённый сокет либо причину неудавшегося переноса.
 		case next := <-transfer:
 			transfer = nil
+			finishTransfer = next.flush
 			if next.conn == nil {
 				end = next.failure
 				end.interrupted = true
+				diagnostic.Event(next.observed, a.logger, slog.LevelDebug, "chat_provider_reconnect", a.Provider(), "eventsub.session_reconnect",
+					slog.String("result", "failed"), slog.String("provider_session_id", subscription.Transport.SessionID),
+					slog.String("reason", string(next.failure.reason)), slog.Float64("retry_after_ms", float64(next.failure.retryAfter)/float64(time.Millisecond)))
 				if !disconnectedAt.IsZero() {
 					return end, nil
 				}
@@ -356,6 +457,9 @@ func (a *Adapter) readSubscribed(ctx context.Context, req core.ChatReadRequest, 
 			}
 			if !disconnectedAt.IsZero() && next.session.welcomeAt.After(disconnectedAt) {
 				next.discard()
+				diagnostic.Event(next.observed, a.logger, slog.LevelDebug, "chat_provider_reconnect", a.Provider(), "eventsub.session_reconnect",
+					slog.String("result", "rejected"), slog.String("provider_session_id", next.session.ID),
+					slog.String("reason", "old_socket_disconnected_before_welcome"))
 				return end, nil
 			}
 			// old остаётся источником всех кадров, уже принятых до закрытия сокета.
@@ -372,26 +476,43 @@ func (a *Adapter) readSubscribed(ctx context.Context, req core.ChatReadRequest, 
 			if failure.state != "" || err != nil {
 				return failure, err
 			}
+			// previousSessionID сохраняет прежний сеанс после принятого переноса подписки.
+			previousSessionID := subscription.Transport.SessionID
 			subscription.Transport.SessionID = next.session.ID
 			closing.Stop()
 			closing, closeAt = nil, nil
 			disconnectedAt = time.Time{}
+			diagnostic.Event(next.observed, a.logger, slog.LevelInfo, "chat_subscription_recovered", a.Provider(), "eventsub.session_reconnect",
+				slog.String("result", "succeeded"), slog.String("subscription_id", subscription.ID),
+				slog.String("previous_provider_session_id", previousSessionID), slog.String("provider_session_id", next.session.ID))
+			next.flush()
+			finishTransfer = nil
+			flushGrace()
+			graceObserved, flushGrace = ctx, nil
+			flushChecks()
+			// Новый сокет уже получает кадры. Контроль тишины начинается при возврате к их обработке.
 			idle.Reset(socket.keepalive)
 			idleAt = idle.C
 
 		// packet передаёт очередной кадр, open показывает доступность канала приёма.
 		case packet, open := <-frames:
 			if !open || packet.reason != core.ChatReasonNone {
-				if packet.reason == core.ChatReasonLimit {
-					end.reason = packet.reason
-					return end, nil
-				}
-				if open && transfer != nil {
+				if open && transfer != nil && packet.reason != core.ChatReasonLimit {
+					a.logEventSubDisconnect(graceObserved, subscription, packet.reason, packet.cause)
 					// Новый сокет мог подтвердиться раньше отказа старого.
 					// Сравнение меток не зависит от порядка готовых ветвей select.
 					disconnectedAt = packet.observedAt
 					frames = nil
 					continue
+				}
+				if open {
+					a.logEventSubDisconnect(graceObserved, subscription, packet.reason, packet.cause)
+				} else {
+					a.logEventSubDisconnect(graceObserved, subscription, end.reason, nil)
+				}
+				if packet.reason == core.ChatReasonLimit {
+					end.reason = packet.reason
+					return end, nil
 				}
 				return end, nil
 			}
@@ -414,17 +535,26 @@ func (a *Adapter) readSubscribed(ctx context.Context, req core.ChatReadRequest, 
 				closeAt, transfer = closing.C, result
 				idle.Stop()
 				idleAt = nil
+				graceObserved, flushGrace = diagnostic.Stage(ctx)
+				// observed и flush принадлежат сначала рукопожатию, затем владельцу результата переноса.
+				observed, flush := diagnostic.Stage(working)
+				diagnostic.Event(observed, a.logger, slog.LevelDebug, "chat_provider_reconnect", a.Provider(), "eventsub.session_reconnect",
+					slog.String("result", "requested"), slog.String("provider_session_id", session.ID),
+					slog.Group("request", slog.String("url", session.ReconnectURL)))
 				// Функция выполняет перенос и закрывает сокет, если читатель уже ушёл.
 				workers.Go(func() {
 					// grace и stop ограничивают допуск и рукопожатие общим сроком переноса.
-					grace, stop := context.WithTimeout(working, reconnectGrace)
+					grace, stop := context.WithTimeout(observed, reconnectGrace)
 					defer stop()
 					// next содержит новый сокет, пока его не принял основной цикл.
 					next := a.openHandover(grace, req, session.ReconnectURL)
+					next.observed, next.flush = observed, flush
 					select {
 					case result <- next:
 					case <-working.Done():
 						next.discard()
+						stop()
+						flush()
 					}
 				})
 				continue
@@ -432,6 +562,9 @@ func (a *Adapter) readSubscribed(ctx context.Context, req core.ChatReadRequest, 
 			// alive отмечает подтверждение активности текущего чата, failure и err завершают чтение при отказе.
 			alive, failure, err := acceptEventSubFrame(ctx, req, sink, subscription, frame)
 			if failure.state != "" || err != nil {
+				if failure.state != "" && frame.Metadata.Kind == "revocation" {
+					a.logEventSubDisconnect(graceObserved, subscription, failure.reason, errors.New(frame.Payload.Subscription.Status))
+				}
 				return failure, err
 			}
 			if alive && idleAt != nil {
@@ -520,6 +653,9 @@ func revokedEventSub(status string) eventSubFailure {
 // При ответе сверяет приложение и пользователя, чтобы в рамках этого
 // сокета не принять набор другого читателя или приложения.
 func (a *Adapter) checkReaderCredentials(ctx context.Context, req core.ChatReadRequest) error {
+	// flush выводит проверку после освобождения допуска аккаунта и сверки его идентичности.
+	ctx, flush := diagnostic.Stage(ctx)
+	defer flush()
 	// checkCtx и cancel ограничивают проверку и возможный обмен пары.
 	checkCtx, cancel := context.WithTimeout(ctx, a.limits.HTTPTimeout)
 	defer cancel()

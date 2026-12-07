@@ -187,7 +187,7 @@ func (s *Service) Claim(ctx context.Context, requestID string) (ExecutionFence, 
 // MarkIssued сохраняет переход точной CLAIMED-попытки в ISSUED перед внешними действиями; для запуска
 // также отмечает выдачу Session или Output.
 func (s *Service) MarkIssued(ctx context.Context, f ExecutionFence) error {
-	return s.uow.Write(ctx, func(r Repositories) error {
+	return s.commandWrite(ctx, func(r Repositories, entries *[]commandLogEntry) error {
 		// В транзакции сверяет ExecutionFence и CLAIMED, затем сохраняет ISSUED у квитанции и признак
 		// возможного внешнего исполнения у Session либо выхода.
 
@@ -216,6 +216,7 @@ func (s *Service) MarkIssued(ctx context.Context, f ExecutionFence) error {
 		if err = r.Runtime.UpdateReceipt(ctx, c, old); err != nil {
 			return err
 		}
+		recordCommandLog(entries, "dispatch", c, session.StreamID, o)
 		if c.Kind == CommandStartSession {
 			if session.State != SessionStarting {
 				return ErrStale
@@ -257,7 +258,7 @@ func (s *Service) Complete(ctx context.Context, f ExecutionFence, result Complet
 	if result.Success && f.OutputID == "" {
 		writeCtx = context.WithValue(ctx, chatTestWriteKey{}, &target)
 	}
-	return s.uow.Write(writeCtx, func(r Repositories) error {
+	return s.commandWrite(writeCtx, func(r Repositories, entries *[]commandLogEntry) error {
 		// В транзакции принимает результат только актуальной попытки, обновляет жизненный цикл и квитанцию,
 		// при отказе отзывает намерение и сохраняет необходимость очистки; успех выхода не создаёт наблюдаемое
 		// PUBLISHING. Перед повторной попыткой очищает сведения о возможном COMMIT предыдущей попытки.
@@ -296,7 +297,7 @@ func (s *Service) Complete(ctx context.Context, f ExecutionFence, result Complet
 				if err = stopSession(ctx, r, &session); err != nil {
 					return err
 				}
-				if err = cancelCommands(ctx, r, session.ID, "", c.ID, false); err != nil {
+				if err = cancelCommands(ctx, r, entries, session, nil, c.ID, false); err != nil {
 					return err
 				}
 				session.State = SessionFailed
@@ -337,7 +338,7 @@ func (s *Service) Complete(ctx context.Context, f ExecutionFence, result Complet
 			if err = r.Runtime.UpdateSession(ctx, session, old); err != nil {
 				return err
 			}
-			if err = settleSessionStops(ctx, r, session.ID, c.ID, result); err != nil {
+			if err = settleSessionStops(ctx, r, entries, session, c.ID, result); err != nil {
 				return err
 			}
 		case CommandStartOutput, CommandAddOutput:
@@ -350,7 +351,7 @@ func (s *Service) Complete(ctx context.Context, f ExecutionFence, result Complet
 				if err = stopOutput(ctx, r, session, o, true); err != nil {
 					return err
 				}
-				if err = cancelCommands(ctx, r, session.ID, o.ID, c.ID, false); err != nil {
+				if err = cancelCommands(ctx, r, entries, session, o, c.ID, false); err != nil {
 					return err
 				}
 				if o.CleanupPending && !session.CleanupPending {
@@ -401,6 +402,7 @@ func (s *Service) Complete(ctx context.Context, f ExecutionFence, result Complet
 		if err = r.Runtime.UpdateReceipt(ctx, c, old); err != nil {
 			return err
 		}
+		recordCommandLog(entries, "completion", c, session.StreamID, o)
 		if err = insertEvent(ctx, r, session.ID, c.OutputID, "command_completed", "Получен результат исполнения команды"); err != nil {
 			return err
 		}
@@ -433,7 +435,7 @@ func releaseTerminalHolds(ctx context.Context, r Repositories, session Session) 
 // соответствующие признаки и удержания в одной транзакции; физическое завершение должен доказать
 // вызывающий.
 func (s *Service) AcknowledgeCleanup(ctx context.Context, f CleanupFence) error {
-	return s.uow.Write(ctx, func(r Repositories) error {
+	return s.commandWrite(ctx, func(r Repositories, entries *[]commandLogEntry) error {
 		// В транзакции сверяет точное намерение очистки, записывает подтверждение и снимает соответствующие
 		// признаки и удержания только при допустимом поколении; ошибки возвращаются владельцу транзакции.
 
@@ -469,6 +471,8 @@ func (s *Service) AcknowledgeCleanup(ctx context.Context, f CleanupFence) error 
 		if err != nil {
 			return err
 		}
+		// output удерживает уже прочитанный снимок выхода для связи завершённых Stop/Detach.
+		var output *SessionOutput
 		if intent.OutputID != "" {
 			// o содержит очищаемый выход, а err — результат его чтения.
 			o, err := r.Runtime.Output(ctx, intent.OutputID)
@@ -491,6 +495,7 @@ func (s *Service) AcknowledgeCleanup(ctx context.Context, f CleanupFence) error 
 			if err = releaseOutputHolds(ctx, r, session, o); err != nil {
 				return err
 			}
+			output = &o
 		} else {
 			if !session.CleanupPending || session.Incarnation != intent.Incarnation || session.Lifecycle <= intent.Lifecycle {
 				return ErrStale
@@ -522,7 +527,7 @@ func (s *Service) AcknowledgeCleanup(ctx context.Context, f CleanupFence) error 
 		if err = r.Runtime.UpdateSession(ctx, session, old); err != nil {
 			return err
 		}
-		if err = settleCleanupCommands(ctx, r, intent); err != nil {
+		if err = settleCleanupCommands(ctx, r, entries, intent, output); err != nil {
 			return err
 		}
 		if session.State.Terminal() {
@@ -624,11 +629,11 @@ func (s *Service) Recover(ctx context.Context) error {
 	})
 }
 
-// settleSessionStops завершает остальные незавершённые команды остановки той же Session общим
-// результатом, пропуская указанную квитанцию.
-func settleSessionStops(ctx context.Context, r Repositories, sessionID, exclude ID, result Completion) error {
+// settleSessionStops завершает остальные незавершённые команды остановки session общим результатом
+// result, пропуская exclude. entries получает снимки изменённых квитанций.
+func settleSessionStops(ctx context.Context, r Repositories, entries *[]commandLogEntry, session Session, exclude ID, result Completion) error {
 	// q задаёт постраничное чтение незавершённых команд одной сессии.
-	q := ListQuery{Limit: MaxListLimit, SessionID: sessionID, PendingOnly: true}
+	q := ListQuery{Limit: MaxListLimit, SessionID: session.ID, PendingOnly: true}
 	for {
 		// commands содержит страницу команд для завершения соседних stop, а err — результат её
 		// чтения.
@@ -657,6 +662,7 @@ func settleSessionStops(ctx context.Context, r Repositories, sessionID, exclude 
 			if err = r.Runtime.UpdateReceipt(ctx, c, old); err != nil {
 				return err
 			}
+			recordCommandLog(entries, "completion", c, session.StreamID, nil)
 		}
 		if len(commands) < q.Limit {
 			return nil

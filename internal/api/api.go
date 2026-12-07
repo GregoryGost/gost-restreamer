@@ -502,7 +502,7 @@ func register[I, O any](a *API, op huma.Operation, handler func(context.Context,
 				err = encodeErr
 			}
 		}
-		return out, a.problem(err)
+		return out, a.operationProblem(ctx, err)
 	})
 	if bodyMedia != nil {
 		bodyMedia.Schema = publicBody

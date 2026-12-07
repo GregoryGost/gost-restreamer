@@ -96,7 +96,7 @@ func decodeCursor(s string, current core.RuntimeCursor) (core.RuntimeCursor, err
 // apiContextKey выделяет собственный тип ключа контекста для состояния HTTP-запроса.
 type apiContextKey struct{}
 
-// requestState связывает запрос с API и освобождением занятого места SSE.
+// requestState связывает запрос с API, освобождением занятого места SSE и диагностикой команды.
 type requestState struct {
 	// api указывает API, обслуживающий текущий запрос.
 	api *API
@@ -105,6 +105,8 @@ type requestState struct {
 	cleanup func()
 	// problem удерживает типизированный отказ resolver до преобразования ответа текущего запроса.
 	problem huma.StatusError
+	// command сохраняет поля проверенного запроса управления до выбора его HTTP-ответа.
+	command *commandDiagnostic
 }
 
 // EventsInput принимает публичную позицию подписки из query или Last-Event-ID и переносит подготовленную

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 
 	"github.com/GregoryGost/gost-restreamer/internal/api"
 	"github.com/GregoryGost/gost-restreamer/internal/buildinfo"
@@ -86,10 +87,16 @@ type Application struct {
 	// httpServe наблюдает результат HTTP Serve; ingestServe наблюдает результат RTMP Serve для Wait
 	// и остановки.
 	httpServe, ingestServe *operation
-	// startupLog сохраняет незавершённую стартовую запись, если срок запуска истёк во время вывода.
+	// startupLog сохраняет последнюю стартовую запись до завершения вывода и закрытия журнала.
 	startupLog *operation
-	// failureLog хранит операцию записи первой причины остановки до завершения приложения.
-	failureLog *operation
+	// startupStage называет текущий этап сборки до первого отказа либо очищается после готовности.
+	startupStage string
+	// shutdownLog содержит последнюю начатую запись остановки. Она ждёт предыдущую запись
+	// перед собственным выводом, поэтому все записи завершатся к закрытию её done.
+	shutdownLog *operation
+	// shutdownCauseLogged, shutdownPendingLogged и shutdownResultLogged отмечают однократное
+	// начало записи причины, первого неподтверждённого результата и итога освобождения ресурсов.
+	shutdownCauseLogged, shutdownPendingLogged, shutdownResultLogged bool
 	// owners сохраняет обязанности освобождения каждого приобретённого ресурса, включая частичный
 	// запуск.
 	owners shutdownOwners
@@ -170,7 +177,10 @@ func start(ctx context.Context, c config.Config, d dependencies) (*Application, 
 	// очистке.
 	a := &Application{config: c, gate: make(chan struct{}, 1), done: make(chan struct{})}
 	a.gate <- struct{}{}
-	err = a.acquire(startup, helper, d)
+	// observed сохраняет диагностические факты сборки без вывода внутри её общего срока.
+	var observed startupObservations
+	err = a.acquire(startup, helper, d, &observed)
+	a.publishStartupObservations(startup, observed)
 	if err != nil {
 		// shutdown задаёт независимый срок частичной очистки; stop освобождает его таймер после
 		// попытки остановки.
@@ -180,6 +190,7 @@ func start(ctx context.Context, c config.Config, d dependencies) (*Application, 
 		stop()
 		return a, errors.Join(err, cleanup)
 	}
+	a.startupStage = ""
 	return a, nil
 }
 
@@ -208,8 +219,8 @@ func resolveHelper(name string) (string, error) {
 
 // acquire последовательно приобретает ресурсы и сразу закрепляет их владельцев для очистки при
 // последующем отказе. HTTP и приём OBS начинают обслуживание после связывания всех компонентов; с
-// этого момента слушатели принадлежат транспортам.
-func (a *Application) acquire(ctx context.Context, helper string, d dependencies) error {
+// этого момента слушатели принадлежат транспортам. observed принимает факты для записи после сборки.
+func (a *Application) acquire(ctx context.Context, helper string, d dependencies, observed *startupObservations) error {
 	// checkpoint проверяет отмену и вызывает необязательную тестовую границу после приобретения
 	// каждого ресурса.
 	checkpoint := func(stage string) error {
@@ -226,6 +237,7 @@ func (a *Application) acquire(ctx context.Context, helper string, d dependencies
 	}
 	// err переносит результат последовательного приобретения и настройки общих компонентов.
 	var err error
+	a.startupStage = "logger"
 	a.sink, err = d.logger(logging.Config{Level: a.config.Logging.Level})
 	if a.sink != nil {
 		a.owners.logger = &stopOwner{name: "logger", close: func(ctx context.Context) stopResult {
@@ -245,6 +257,7 @@ func (a *Application) acquire(ctx context.Context, helper string, d dependencies
 	// w содержит сведения о конфликте конфигурационных файлов для обязательного предупреждения до
 	// bind.
 	if w := d.warning; w != nil {
+		a.startupStage = "config_selection"
 		err = a.logStartup(ctx, func() {
 			// Пишет предупреждение о выборе конфигурации до приобретения слушателей.
 			a.sink.LogConfigFilePriorityWarning(w.YAMLPath, w.YMLPath, w.Selected)
@@ -253,6 +266,8 @@ func (a *Application) acquire(ctx context.Context, helper string, d dependencies
 			return err
 		}
 	}
+	observed.startedAt = time.Now()
+	a.startupStage = "http_listener"
 	a.httpListener, err = d.listen(ctx, "tcp", a.config.HTTP.Address)
 	if a.httpListener != nil {
 		a.owners.httpListener = listenerOwner("http_listener", a.httpListener)
@@ -263,6 +278,7 @@ func (a *Application) acquire(ctx context.Context, helper string, d dependencies
 	if err = checkpoint("http_listener"); err != nil {
 		return err
 	}
+	a.startupStage = "ingest_listener"
 	a.ingestListener, err = d.listen(ctx, "tcp", a.config.IngestAddress)
 	if a.ingestListener != nil {
 		a.owners.ingestListener = listenerOwner("ingest_listener", a.ingestListener)
@@ -273,19 +289,14 @@ func (a *Application) acquire(ctx context.Context, helper string, d dependencies
 	if err = checkpoint("ingest_listener"); err != nil {
 		return err
 	}
-	a.store, err = d.openStore(ctx, a.config.DatabasePath(), a.config.StorageOptions())
-	if a.store != nil {
-		a.owners.store = sharedOwner("store", func(context.Context) error {
-			// Закрывает общее хранилище после завершения его пользователей.
-			return a.store.Close()
-		})
-	}
-	if err != nil {
+	a.startupStage = "store"
+	if err = a.acquireStore(ctx, d.openStore, &observed.recovery); err != nil {
 		return err
 	}
 	if err = checkpoint("store"); err != nil {
 		return err
 	}
+	a.startupStage = "core"
 	a.core, err = core.NewService(a.store, a.store.Incarnation())
 	if err != nil {
 		return err
@@ -293,6 +304,7 @@ func (a *Application) acquire(ctx context.Context, helper string, d dependencies
 	if err = a.core.ConfigureTelemetry(ctx, a.config.TelemetryLimits()); err != nil {
 		return err
 	}
+	a.startupStage = "files"
 	a.files, err = fallback.OpenFileStoreWithLimits(a.config.Paths.Data, processowner.Limits(a.config.Process.Limits))
 	if a.files != nil {
 		a.owners.files = sharedOwner("files", func(context.Context) error {
@@ -306,6 +318,7 @@ func (a *Application) acquire(ctx context.Context, helper string, d dependencies
 	if err = checkpoint("files"); err != nil {
 		return err
 	}
+	a.startupStage = "processes"
 	// registry содержит созданный реестр процессов, сохраняемый в Application до запуска его
 	// пользователей.
 	registry, err := processowner.New(a.config.ProcessConfig(helper))
@@ -322,9 +335,11 @@ func (a *Application) acquire(ctx context.Context, helper string, d dependencies
 	if err = checkpoint("processes"); err != nil {
 		return err
 	}
-	// fc дополняет настройки подготовки общим реестром физических процессов.
+	a.startupStage = "preparation"
+	// fc дополняет настройки подготовки общим реестром процессов и журналом приложения.
 	fc := a.config.FallbackConfig()
 	fc.ProcessRegistry = registry
+	fc.Logger = a.sink.Logger()
 	a.preparation, err = fallback.NewManager(a.core, a.files, fc)
 	if a.preparation != nil {
 		a.owners.preparation = newStopOwner("preparation", a.preparation.Close)
@@ -335,6 +350,7 @@ func (a *Application) acquire(ctx context.Context, helper string, d dependencies
 	if err = checkpoint("preparation"); err != nil {
 		return err
 	}
+	a.startupStage = "ingest"
 	// Порт допуска связывается с Manager до публикации слушателя и затем остаётся неизменным.
 	// manager связывает допуск входного RTMP с фактически созданным менеджером до публикации
 	// слушателя.
@@ -357,6 +373,7 @@ func (a *Application) acquire(ctx context.Context, helper string, d dependencies
 	if err = checkpoint("ingest"); err != nil {
 		return err
 	}
+	a.startupStage = "manager"
 	// sc дополняет настройки менеджера рабочими зависимостями, единым журналом и открытием
 	// проверенных файлов.
 	sc := a.config.SessionConfig()
@@ -380,12 +397,14 @@ func (a *Application) acquire(ctx context.Context, helper string, d dependencies
 	if err = checkpoint("manager"); err != nil {
 		return err
 	}
+	a.startupStage = "chat"
 	if err = a.acquireChat(); err != nil {
 		return err
 	}
 	if err = checkpoint("chat"); err != nil {
 		return err
 	}
+	a.startupStage = "gpu"
 	a.gpu, err = monitoring.StartGPU(ctx, a.core, gpu.Config(a.config.GPU), gpu.NativeProvider())
 	if a.gpu != nil {
 		a.owners.gpu = &stopOwner{name: "gpu", close: func(ctx context.Context) stopResult {
@@ -403,6 +422,7 @@ func (a *Application) acquire(ctx context.Context, helper string, d dependencies
 	if err = checkpoint("gpu"); err != nil {
 		return err
 	}
+	a.startupStage = "api"
 	a.api, err = api.New(api.Config{
 		Core: a.core, Commands: a.manager, Fallback: a.preparation, Chat: a.chat, ChatLimits: a.config.Chat,
 		Capabilities: capabilities{api.ExecutableCapabilities{FFmpeg: a.config.Executables.FFmpeg, FFprobe: a.config.Executables.FFprobe, Helper: helper}},
@@ -417,6 +437,7 @@ func (a *Application) acquire(ctx context.Context, helper string, d dependencies
 	if err = checkpoint("api"); err != nil {
 		return err
 	}
+	a.startupStage = "http"
 	a.http = &http.Server{Handler: a.api.Handler(), ReadHeaderTimeout: a.config.HTTP.ReadHeaderTimeout, IdleTimeout: a.config.HTTP.IdleTimeout, MaxHeaderBytes: a.config.HTTP.MaxHeaderBytes, ErrorLog: slog.NewLogLogger(a.sink.Logger().Handler(), slog.LevelError)}
 	a.owners.transport = &stopOwner{name: "http_transport", close: func(ctx context.Context) stopResult {
 		// Пробует штатную остановку HTTP, а при ошибке закрывает транспорт принудительно и возвращает обе
@@ -457,9 +478,11 @@ func (a *Application) acquire(ctx context.Context, helper string, d dependencies
 	build := buildinfo.Current()
 	// httpAddress и ingestAddress сохраняют адреса слушателей для записи после передачи транспортам.
 	httpAddress, ingestAddress := a.HTTPAddress(), a.IngestAddress()
+	a.startupStage = "ready_log"
 	return a.logStartup(ctx, func() {
 		// Пишет адреса и версию приложения после запуска обслуживания.
-		a.sink.Logger().Info("application_started", "http", httpAddress, "ingest", ingestAddress,
+		a.sink.Logger().InfoContext(ctx, "application_started", "component", "app", "operation", "startup",
+			"result", "started_serving", "incarnation", a.store.Incarnation(), "http", httpAddress, "ingest", ingestAddress,
 			"version", build.Version, "commit", build.Commit, "dirty", build.Dirty, "go_version", build.GoVersion)
 	})
 }

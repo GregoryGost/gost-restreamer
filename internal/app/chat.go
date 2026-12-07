@@ -17,7 +17,7 @@ import (
 func (a *Application) acquireChat() error {
 	// limits задаёт единые бюджеты адаптеров и Manager для всего срока работы приложения.
 	limits := a.config.Chat
-	// logger записывает входящие сообщения поставщиков в общий журнал приложения.
+	// logger передаёт события Manager и адаптеров в общий журнал приложения.
 	logger := a.sink.Logger()
 	// youtubeAdapter ограничивает discovery и чтение чата YouTube; err сообщает об отказе сборки.
 	youtubeAdapter, err := youtube.New(limits, logger)
@@ -34,7 +34,7 @@ func (a *Application) acquireChat() error {
 	if err != nil {
 		return fmt.Errorf("чат VK Видео Live: %w", err)
 	}
-	a.chat, err = chat.New(context.Background(), a.core, a.store, limits, []core.ChatAdapterPort{youtubeAdapter, twitchAdapter, vkAdapter})
+	a.chat, err = chat.NewWithLogger(context.Background(), a.core, a.store, limits, []core.ChatAdapterPort{youtubeAdapter, twitchAdapter, vkAdapter}, logger)
 	if a.chat != nil {
 		a.owners.chat = &stopOwner{name: "chat", close: func(ctx context.Context) stopResult {
 			// Запрашивает остановку чатов и подтверждает выход всех операций отдельным сигналом Done.

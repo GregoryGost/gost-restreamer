@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/GregoryGost/gost-restreamer/internal/chat/diagnostic"
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 )
 
@@ -37,8 +39,9 @@ type devEnvelope[T any] struct {
 // readHTTP выполняет конечный HTTP-запрос и закрывает его тело перед возвратом.
 // Ответы квоты, сервера и отказа Bearer классифицируются по заголовкам сразу.
 // Для остальных ответов срок включает чтение тела, а заголовки сохраняются
-// при отказе чтения. Исходные сетевые ошибки остаются в адаптере.
-func (a *Adapter) readHTTP(req *http.Request) (httpResult, error) {
+// при отказе чтения. operation и requestBody описывают выполняемый запрос для
+// местного журнала, где доступна исходная сетевая ошибка.
+func (a *Adapter) readHTTP(req *http.Request, operation string, requestBody []byte) (httpResult, error) {
 	// ctx отвечает за отмену вызывающим. bounded ограничивает время HTTP, cancel снимает его таймер.
 	ctx := req.Context()
 	bounded, cancel := context.WithTimeout(ctx, a.limits.HTTPTimeout)
@@ -46,9 +49,22 @@ func (a *Adapter) readHTTP(req *http.Request) (httpResult, error) {
 	// client сохраняет запрет перенаправления также для транспорта протокольного теста.
 	client := *a.httpClient
 	client.CheckRedirect = refuseRedirect
+	// exchange накапливает уже доступные данные для журнала. На быстрых
+	// ветвях отклонения тело намеренно остаётся непрочитанным.
+	exchange := diagnostic.HTTPExchange{Request: req, RequestBody: requestBody}
+	if a.logger != nil && a.logger.Enabled(ctx, slog.LevelDebug) {
+		// started измеряет фактическое обращение вплоть до закрытия тела.
+		started := time.Now()
+		// Отложенная функция получает фактический сетевой исход по любому пути возврата.
+		defer func() {
+			exchange.Elapsed = time.Since(started)
+			diagnostic.HTTP(ctx, a.logger, a.Provider(), operation, exchange)
+		}()
+	}
 
 	// response предоставляет заголовки и тело. err сообщает о сбое запроса.
 	response, err := client.Do(req.WithContext(bounded))
+	exchange.Response, exchange.Err = response, err
 	if err != nil {
 		if ctx.Err() != nil {
 			return httpResult{}, ctx.Err()
@@ -61,6 +77,7 @@ func (a *Adapter) readHTTP(req *http.Request) (httpResult, error) {
 	// result сохраняет данные классификации до чтения полезной нагрузки.
 	result := httpResult{status: response.StatusCode, retryAfter: response.Header.Get("Retry-After")}
 	if ctx.Err() != nil {
+		exchange.Err = ctx.Err()
 		return result, ctx.Err()
 	}
 	if result.status == http.StatusTooManyRequests || result.status >= http.StatusInternalServerError && result.status < 600 ||
@@ -72,9 +89,20 @@ func (a *Adapter) readHTTP(req *http.Request) (httpResult, error) {
 	// body содержит прочитанные байты, err сообщает об отказе чтения.
 	body, err := io.ReadAll(io.LimitReader(response.Body, maximum+1))
 	if ctx.Err() != nil {
+		exchange.Err = ctx.Err()
 		return result, ctx.Err()
 	}
-	if err != nil || bounded.Err() != nil || int64(len(body)) > maximum || !utf8.Valid(body) {
+	if err != nil || bounded.Err() != nil {
+		exchange.Err = errors.Join(err, bounded.Err())
+		return result, core.ErrNotReady
+	}
+	if int64(len(body)) > maximum {
+		exchange.Err = errors.New("VK Video Live response exceeds the HTTP body limit")
+		return result, core.ErrNotReady
+	}
+	exchange.ResponseBody = body
+	if !utf8.Valid(body) {
+		exchange.Err = errors.New("VK Video Live response is not valid UTF-8")
 		return result, core.ErrNotReady
 	}
 	result.body = body
@@ -83,14 +111,15 @@ func (a *Adapter) readHTTP(req *http.Request) (httpResult, error) {
 
 // bearerGET передаёт token только в заголовке запроса фиксированного маршрута path.
 // query содержит уже экранированные параметры или пустую строку.
-func (a *Adapter) bearerGET(ctx context.Context, path, query, token string) (httpResult, error) {
+// operation связывает результат запроса с шагом DevAPI в журнале.
+func (a *Adapter) bearerGET(ctx context.Context, operation, path, query, token string) (httpResult, error) {
 	// request содержит запрос DevAPI. err сообщает о невозможности построить фиксированный URL.
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, a.apiBase+path+query, nil)
 	if err != nil {
 		return httpResult{}, core.ErrNotReady
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
-	return a.readHTTP(request)
+	return a.readHTTP(request, operation, nil)
 }
 
 // errorCode читает только документированный машинный код. Текст и вложенные данные ошибки
@@ -168,10 +197,13 @@ func (a *Adapter) Discover(ctx context.Context, source core.ChatSource, credenti
 	if !validCredentials(credentials, source.AccountID) {
 		return core.ChatDiscovery{State: core.ChatAuthRequired, Reason: core.ChatReasonCredentials}, nil
 	}
+	// flush выводит ответ после проверки статуса и разбора точного ID канала.
+	ctx, flush := diagnostic.Stage(ctx)
+	defer flush()
 	// query передаёт slug как единственное значение параметра.
 	query := url.Values{"channel_url": {source.ChannelHint}}.Encode()
 	// result содержит ограниченный ответ канала. err отличает отмену и неполное тело.
-	result, err := a.bearerGET(ctx, "/v1/channel", "?"+query, credentials.Bundle.VKVideoLive.AccessToken)
+	result, err := a.bearerGET(ctx, "devapi.channel", "/v1/channel", "?"+query, credentials.Bundle.VKVideoLive.AccessToken)
 	if ctx.Err() != nil {
 		return core.ChatDiscovery{}, ctx.Err()
 	}
@@ -196,6 +228,7 @@ func (a *Adapter) Discover(ctx context.Context, source core.ChatSource, credenti
 		} `json:"channel"`
 	}]
 	if json.Unmarshal(result.body, &envelope) != nil || envelope.Data == nil || len(envelope.Error) != 0 || envelope.Data.Channel.ID <= 0 {
+		a.logDevAPIResponseFailure(ctx, "devapi.channel", "missing_or_invalid_channel")
 		return core.ChatDiscovery{State: core.ChatRetrying, Reason: core.ChatReasonNetwork}, nil
 	}
 	return core.ChatDiscovery{ChannelID: strconv.FormatInt(envelope.Data.Channel.ID, 10)}, nil

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/GregoryGost/gost-restreamer/internal/chat/diagnostic"
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 )
 
@@ -39,6 +40,9 @@ func (m *Manager) ConnectYouTube(ctx context.Context, request core.ChatAuthoriza
 		return core.ChatAccount{}, core.ChatReasonNone, err
 	}
 	defer finish()
+	// flush выводит проверку и результат записи после освобождения допуска замены.
+	operation, flush := diagnostic.Stage(operation)
+	defer flush()
 	// writeID связывает запись с квитанцией, release освобождает допуск замены, err сообщает об отказе.
 	writeID, release, err := m.reserveSynchronousAuthorization(request)
 	if err != nil {
@@ -48,6 +52,7 @@ func (m *Manager) ConnectYouTube(ctx context.Context, request core.ChatAuthoriza
 		return core.ChatAccount{}, core.ChatReasonNone, err
 	}
 	defer release()
+	operation = authorizationDiagnostic(operation, request.AccountID, writeID)
 	// bundle принадлежит этой операции и используется для проверки и записи одного и того же ключа.
 	bundle := copyCredentialBundle(request.Bundle)
 	// reason и err сообщают безопасный результат проверки до входа в операцию записи.
@@ -63,10 +68,13 @@ func (m *Manager) ConnectYouTube(ctx context.Context, request core.ChatAuthoriza
 	return account, core.ChatReasonNone, err
 }
 
-// verifyYouTubeAuthorization разрешает сохранение только после успешной проверки без причины отказа.
-func (m *Manager) verifyYouTubeAuthorization(ctx context.Context, validator youtubeKeyValidator, key string) (core.ChatReason, error) {
-	// reason сообщает результат платформы, err сопровождает невозможность выполнить проверку.
-	reason, err := m.verifyYouTubeKey(ctx, validator, key)
+// verifyYouTubeAuthorization проверяет key через validator и разрешает сохранение только при
+// успехе без причины отказа. ctx связывает сетевой результат с последующей записью, reason и err
+// сообщают результат проверки в публичном контракте.
+func (m *Manager) verifyYouTubeAuthorization(ctx context.Context, validator youtubeKeyValidator, key string) (reason core.ChatReason, err error) {
+	// Запись фиксирует результат проверки ключа после возврата сетевого допуска.
+	defer func() { m.logCredentialsCheck(ctx, core.ChatYouTube, reason, err) }()
+	reason, err = m.verifyYouTubeKey(ctx, validator, key)
 	if reason.Validate() != nil {
 		return core.ChatReasonConfiguration, core.ErrInvalid
 	}
@@ -85,6 +93,9 @@ func (m *Manager) verifyYouTubeAuthorization(ctx context.Context, validator yout
 // verifyYouTubeKey ограничивает сетевой запрос проверки ключа тем же бюджетом, что и обнаружение.
 // При заполнении бюджета операция сразу возвращает ErrBusy, поэтому проверка не удерживает очередь.
 func (m *Manager) verifyYouTubeKey(ctx context.Context, validator youtubeKeyValidator, key string) (core.ChatReason, error) {
+	// flush оставляет вывод внешней авторизации либо выполняет его после последней проверки срока и освобождения слота.
+	ctx, flush := diagnostic.Stage(ctx)
+	defer flush()
 	select {
 	case <-ctx.Done():
 		return core.ChatReasonNone, ctx.Err()

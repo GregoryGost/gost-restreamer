@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/GregoryGost/gost-restreamer/internal/chat/diagnostic"
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 	"github.com/coder/websocket"
 )
@@ -118,24 +119,30 @@ type eventSubFailure struct {
 
 // readEventSubFrame читает один конверт до limit байт из conn в пределах ctx.
 // Журнал получает сообщения текущего чтения req до типизированного разбора.
-// При отказе вызывающий получает безопасную причину без данных кадра.
-func (a *Adapter) readEventSubFrame(ctx context.Context, req core.ChatReadRequest, conn *websocket.Conn, limit uint64) (eventSubFrame, core.ChatReason) {
+// Вместе с безопасной причиной адаптер получает доступные байты и подробность
+// ошибки. Эти значения предназначены для собственного журнала адаптера.
+func (a *Adapter) readEventSubFrame(ctx context.Context, req core.ChatReadRequest, conn *websocket.Conn, limit uint64) (eventSubFrame, core.ChatReason, []byte, error) {
 	// kind различает текстовый и двоичный кадры, data содержит ограниченный JSON, err сообщает об отказе чтения.
 	kind, data, err := conn.Read(ctx)
 	if errors.Is(err, websocket.ErrMessageTooBig) || uint64(len(data)) > limit {
-		return eventSubFrame{}, core.ChatReasonLimit
+		return eventSubFrame{}, core.ChatReasonLimit, data, errors.Join(err, websocket.ErrMessageTooBig)
 	}
-	if err != nil || kind != websocket.MessageText {
-		return eventSubFrame{}, core.ChatReasonNetwork
+	if err != nil {
+		return eventSubFrame{}, core.ChatReasonNetwork, data, err
+	}
+	if kind != websocket.MessageText {
+		return eventSubFrame{}, core.ChatReasonNetwork, data, errors.New("EventSub requires a text frame")
 	}
 	a.logEventSubFrame(ctx, req, data)
 	// frame содержит разобранное сообщение с полями, необходимыми для определения события.
 	var frame eventSubFrame
-	if json.Unmarshal(data, &frame) != nil || !validEventSubID(frame.Metadata.ID) ||
-		frame.Metadata.Kind == "" || frame.Metadata.Timestamp.IsZero() || frame.Payload == nil {
-		return eventSubFrame{}, core.ChatReasonNetwork
+	if err = json.Unmarshal(data, &frame); err != nil {
+		return eventSubFrame{}, core.ChatReasonNetwork, data, err
 	}
-	return frame, core.ChatReasonNone
+	if !validEventSubID(frame.Metadata.ID) || frame.Metadata.Kind == "" || frame.Metadata.Timestamp.IsZero() || frame.Payload == nil {
+		return eventSubFrame{}, core.ChatReasonNetwork, data, errors.New("invalid EventSub envelope")
+	}
+	return frame, core.ChatReasonNone, data, nil
 }
 
 // openEventSub открывает один сокет и сверяет первое приветствие Twitch.
@@ -143,8 +150,14 @@ func (a *Adapter) readEventSubFrame(ctx context.Context, req core.ChatReadReques
 // диагностику с чтением. При ошибке сокет
 // закрывается здесь, а при успехе его принимает вызывающий код.
 func (a *Adapter) openEventSub(ctx context.Context, req core.ChatReadRequest, socketURL string) (*websocket.Conn, eventSubSession, eventSubFailure) {
+	// flush ждёт окончания рукопожатия. При открытии для подписки или переноса выводом управляет вызывающий код.
+	ctx, flush := diagnostic.Stage(ctx)
+	defer flush()
+	// started отмечает начало HTTP Upgrade, не включая ожидание приветствия.
+	started := time.Now()
 	// conn принимает сокет, response даёт HTTP-статус отказа, err сообщает ошибку установки соединения.
 	conn, response, err := websocket.Dial(ctx, socketURL, &websocket.DialOptions{HTTPClient: a.httpClient})
+	a.logEventSubDial(ctx, socketURL, response, time.Since(started), err)
 	if err != nil {
 		if response != nil && (response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500) {
 			return nil, eventSubSession{}, a.subscriptionFailure(response.StatusCode, response.Header)
@@ -154,21 +167,26 @@ func (a *Adapter) openEventSub(ctx context.Context, req core.ChatReadRequest, so
 	// limit вмещает внутренний дополнительный байт счётчика websocket.SetReadLimit.
 	limit := min(a.limits.UpstreamMessageBytes, uint64(math.MaxInt64-1))
 	conn.SetReadLimit(int64(limit))
-	// welcome содержит ожидаемое приветствие, reason сообщает об отказе чтения или разбора.
-	welcome, reason := a.readEventSubFrame(ctx, req, conn, limit)
+	// welcomeStarted отделяет ожидание приветствия от установления WebSocket.
+	welcomeStarted := time.Now()
+	// welcome содержит ожидаемое приветствие, reason классифицирует отказ, wire и welcomeErr сохраняют детали.
+	welcome, reason, wire, welcomeErr := a.readEventSubFrame(ctx, req, conn, limit)
 	if reason == core.ChatReasonNone && welcome.Metadata.Kind == "session_welcome" && welcome.Payload.Session != nil {
 		// session содержит параметры, которым можно доверять после проверки приветствия.
 		session := *welcome.Payload.Session
 		if validEventSubID(session.ID) && session.Status == "connected" &&
 			session.KeepaliveSeconds > 0 && session.KeepaliveSeconds <= maxKeepaliveSeconds && session.ReconnectURL == "" {
 			session.welcomeAt = time.Now()
+			a.logEventSubWelcome(ctx, socketURL, wire, session.ID, session.welcomeAt.Sub(welcomeStarted), nil)
 			return conn, session, eventSubFailure{}
 		}
 	}
 	_ = conn.CloseNow()
 	if reason == core.ChatReasonNone {
 		reason = core.ChatReasonNetwork
+		welcomeErr = errors.New("invalid EventSub session_welcome")
 	}
+	a.logEventSubWelcome(ctx, socketURL, wire, "", time.Since(welcomeStarted), welcomeErr)
 	return nil, eventSubSession{}, eventSubFailure{state: core.ChatRetrying, reason: reason}
 }
 
@@ -203,7 +221,7 @@ func (a *Adapter) subscribeEventSub(ctx context.Context, req core.ChatReadReques
 		defer release()
 	}
 	// status и headers служат для классификации, body несёт результат, err сообщает об отказе транспорта.
-	status, headers, body, err := a.do(request)
+	status, headers, body, err := a.do(request, restDiagnostic{operation: "helix.eventsub.subscribe", body: data, receiptOnly: true})
 	if status != 0 && status != http.StatusAccepted {
 		return eventSubSubscription{}, a.subscriptionFailure(status, headers), status
 	}
@@ -216,13 +234,16 @@ func (a *Adapter) subscribeEventSub(ctx context.Context, req core.ChatReadReques
 		Data []eventSubSubscription `json:"data"`
 	}
 	if json.Unmarshal(body, &response) != nil || len(response.Data) != 1 {
+		a.logHelixSubscription(ctx, sessionID, "", "unexpected_subscription_count_or_response")
 		return eventSubSubscription{}, eventSubFailure{state: core.ChatRetrying, reason: core.ChatReasonNetwork}, status
 	}
 	// confirmed содержит проверяемые поля возвращённой подписки.
 	confirmed := response.Data[0]
 	if !validEventSubID(confirmed.ID) || confirmed.Status != "enabled" || !confirmed.matches(expected) {
+		a.logHelixSubscription(ctx, sessionID, "", "subscription_does_not_match_request")
 		return eventSubSubscription{}, eventSubFailure{state: core.ChatRetrying, reason: core.ChatReasonNetwork}, status
 	}
+	a.logHelixSubscription(ctx, sessionID, confirmed.ID, "")
 	return confirmed, eventSubFailure{}, status
 }
 

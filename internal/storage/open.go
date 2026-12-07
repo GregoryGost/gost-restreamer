@@ -28,7 +28,8 @@ import (
 	sqlitemigrations "github.com/GregoryGost/gost-restreamer/migrations/sqlite"
 )
 
-// Options задаёт явные конечные бюджеты соединений, повторов записи и RAM-наблюдений.
+// Options задаёт бюджеты соединений, повторов записи и RAM-наблюдений, а также
+// необязательный приёмник результата восстановления при открытии.
 type Options struct {
 	// OutputExecutionLimits задаёт общий бюджет физических резервов выходов.
 	OutputExecutionLimits core.OutputExecutionLimits
@@ -53,6 +54,19 @@ type Options struct {
 	RetryTimeout time.Duration
 	// RetryDelay задаёт задержку между разрешёнными повторными попытками записи.
 	RetryDelay time.Duration
+	// ObserveRecovery получает итог после возврата доменной транзакции. Приёмник
+	// вызывается только при открытии и должен быстро сохранить результат для диагностики.
+	ObserveRecovery func(RecoveryResult)
+}
+
+// RecoveryResult описывает фактический вызов восстановления при открытии SQLite.
+type RecoveryResult struct {
+	// Incarnation идентифицирует открытие, которое восстанавливает работу прежних владельцев.
+	Incarnation string
+	// Elapsed содержит время доменного восстановления, включая завершение транзакции.
+	Elapsed time.Duration
+	// Err содержит ошибку восстановления либо nil после успешного завершения.
+	Err error
 }
 
 // Validate проверяет бюджеты без открытия хранилища.
@@ -128,6 +142,7 @@ func Open(ctx context.Context, path string, options Options) (_ *Store, retErr e
 	}
 	// s содержит создаваемый Store, освобождающий полученные ресурсы при ошибке открытия.
 	s := &Store{lock: lock, options: options}
+	s.options.ObserveRecovery = nil
 	defer func() {
 		// При ошибке Open закрывает уже полученные ресурсы Store и объединяет ошибку закрытия с исходной до
 		// перевода в доменную категорию.
@@ -186,7 +201,13 @@ func Open(ctx context.Context, path string, options Options) (_ *Store, retErr e
 	if err != nil {
 		return nil, err
 	}
-	if err = service.Recover(ctx); err != nil {
+	// startedAt ограничивает измерение собственно восстановлением доменных данных.
+	startedAt := time.Now()
+	err = service.Recover(ctx)
+	if options.ObserveRecovery != nil {
+		options.ObserveRecovery(RecoveryResult{Incarnation: s.incarnation, Elapsed: time.Since(startedAt), Err: err})
+	}
+	if err != nil {
 		return nil, fmt.Errorf("восстановить состояние SQLite: %w", err)
 	}
 	return s, nil

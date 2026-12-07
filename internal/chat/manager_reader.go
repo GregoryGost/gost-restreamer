@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"log/slog"
 	"slices"
 	"sort"
 	"sync/atomic"
 	"time"
 
+	"github.com/GregoryGost/gost-restreamer/internal/chat/diagnostic"
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 )
 
@@ -51,6 +53,10 @@ type readerAttempt struct {
 	ingress atomic.Pointer[readerIngress]
 	// connected отмечает подтверждение подписки под блокировкой Manager на протяжении попытки.
 	connected bool
+	// diagnostic связывает уведомление о принятой подписке с этой попыткой и её запросами.
+	diagnostic context.Context
+	// recovering отмечает новую попытку после потери подтверждённой подписки этого читателя.
+	recovering bool
 }
 
 // readerIngress содержит только участников и доказательства, существовавшие во время приёма.
@@ -256,15 +262,22 @@ func (r *managedReader) lockReaderAdmission(ctx context.Context) bool {
 func (r *managedReader) run() {
 	defer r.finish()
 	// retries ограничивает попытки захвата чтения скользящим окном и задержкой.
-	retries := newRetrySchedule(r.manager.limits)
+	retries := newRetrySchedule(r.manager, r.key.channel.Provider, "read")
+	// scope содержит идентификаторы общего читателя, а ctx связывает события с последней попыткой.
+	scope := sessionDiagnostic(r.ctx, r.key.session, r.key.channel.AccountID, slog.String("channel_id", r.key.channel.ChannelID))
+	ctx := scope
+	// recovering отличает повторную подтверждённую подписку от первой попытки нового читателя.
+	recovering := false
 	// resumeToken принадлежит только этому читателю и исчезает при отзыве его поколения.
 	var resumeToken string
 	for r.ctx.Err() == nil {
-		if !retries.waitForSlot(r.ctx) {
+		if !retries.waitForSlot(ctx) {
 			return
 		}
-		// state и connected описывают итог подписки, retry содержит новую позицию и задержку площадки.
-		state, connected, retry := r.readOnce(retries, resumeToken)
+		ctx = r.manager.attemptDiagnostic(scope)
+		// state и reason описывают итог попытки, connected подтверждает подписку,
+		// retry содержит новую позицию и задержку площадки.
+		state, reason, connected, retry := r.readOnce(ctx, retries, resumeToken, recovering)
 		if r.ctx.Err() != nil || terminalReaderState(state) {
 			return
 		}
@@ -279,7 +292,8 @@ func (r *managedReader) run() {
 			}
 			retryAfter = max(0, retry.RetryAfter)
 		}
-		if !retries.wait(r.ctx, retryAfter) {
+		recovering = recovering || connected
+		if !retries.wait(ctx, string(reason), retryAfter) {
 			return
 		}
 	}
@@ -300,60 +314,64 @@ func (r *managedReader) finish() {
 	m.scheduleSourcesLocked()
 }
 
-// readOnce получает текущие реквизиты, передаёт resumeToken и выдаёт отдельный токен callback.
-// Результат возвращает состояние, факт предыдущего подключения и подтверждённые параметры повтора.
-func (r *managedReader) readOnce(retries *retrySchedule, resumeToken string) (core.ChatSourceState, bool, *core.ChatReadRetry) {
+// readOnce получает реквизиты, передаёт resumeToken и выдаёт отдельный токен callback.
+// operation связывает этот вызов с журналом, retries учитывает фактический допуск, recovering
+// передаёт факт потери подтверждённой подписки. state, reason, wasConnected и retry отражают
+// итог чтения, принятое подтверждение подписки и указания для следующей попытки.
+func (r *managedReader) readOnce(operation context.Context, retries *retrySchedule, resumeToken string, recovering bool) (state core.ChatSourceState, reason core.ChatReason, wasConnected bool, retry *core.ChatReadRetry) {
 	// m предоставляет единственный адаптер и владельца полномочий данного аккаунта.
 	m := r.manager
 	if !r.lockReaderAdmission(r.ctx) {
-		return core.ChatStopped, false, nil
+		return core.ChatStopped, core.ChatReasonNone, false, nil
 	}
 	retries.recordStart()
 	m.mu.Unlock()
+	// Запись итога выполняется после освобождения всех допусков этой попытки.
+	defer func() { r.logReadEnd(operation, state, reason, wasConnected) }()
+	diagnostic.Event(operation, m.logger, slog.LevelDebug, "chat_read_attempt", r.key.channel.Provider, "read", slog.String("result", "started"))
 	// credentials содержит полные серверные данные, а err классифицируется без текста ошибки.
-	credentials, err := r.credentials(r.ctx)
+	credentials, err := r.credentials(operation)
 	if err != nil {
-		// state и reason выбирают безопасное состояние отказа credential-owner.
-		state, reason := credentialStatus(err)
+		state, reason = credentialStatus(err)
 		if !r.lockReaderAdmission(r.ctx) {
-			return core.ChatStopped, false, nil
+			return core.ChatStopped, core.ChatReasonNone, false, nil
 		}
 		m.setReaderStatusLocked(r, state, reason)
 		m.mu.Unlock()
-		return state, false, credentialRetry(err)
+		return state, reason, false, credentialRetry(err)
 	}
 	if credentials.AccountID != r.key.channel.AccountID || credentials.Provider != r.key.channel.Provider || credentials.Validate() != nil {
 		if !r.lockReaderAdmission(r.ctx) {
-			return core.ChatStopped, false, nil
+			return core.ChatStopped, core.ChatReasonNone, false, nil
 		}
 		m.setReaderStatusLocked(r, core.ChatAuthRequired, core.ChatReasonCredentials)
 		m.mu.Unlock()
-		return core.ChatAuthRequired, false, nil
+		return core.ChatAuthRequired, core.ChatReasonCredentials, false, nil
 	}
 	// releaseConnection освобождает основной сетевой слот после завершения Read и его соединений.
 	// err сообщает, что читатель остановился, ожидая освобождения сетевого бюджета.
 	releaseConnection, err := acquireChatSlot(r.ctx, m.connections)
 	if err != nil {
-		return core.ChatStopped, false, nil
+		return core.ChatStopped, core.ChatReasonNone, false, nil
 	}
 	defer releaseConnection()
 	// token отличает каждую физическую попытку, включая повторное подключение того же читателя.
 	var token core.ChatWorkerToken
 	if _, err = rand.Read(token[:]); err != nil {
 		if !r.lockReaderAdmission(r.ctx) {
-			return core.ChatStopped, false, nil
+			return core.ChatStopped, core.ChatReasonNone, false, nil
 		}
 		m.setReaderStatusLocked(r, core.ChatFailed, core.ChatReasonConfiguration)
 		m.mu.Unlock()
-		return core.ChatFailed, false, nil
+		return core.ChatFailed, core.ChatReasonConfiguration, false, nil
 	}
 	// ctx и cancel разрешают отзывать отдельно текущую физическую подписку.
-	ctx, cancel := context.WithCancel(r.ctx)
+	ctx, cancel := context.WithCancel(operation)
 	defer cancel()
 	// attempt реализует интерфейс приёма только для выданного токена.
-	attempt := &readerAttempt{reader: r, token: token, cancel: cancel}
+	attempt := &readerAttempt{reader: r, token: token, cancel: cancel, diagnostic: operation, recovering: recovering}
 	if !r.lockReaderAdmission(ctx) {
-		return core.ChatStopped, false, nil
+		return core.ChatStopped, core.ChatReasonNone, false, nil
 	}
 	r.attempt = attempt
 	m.setReaderStatusLocked(r, core.ChatConnecting, core.ChatReasonNone)
@@ -364,17 +382,16 @@ func (r *managedReader) readOnce(retries *retrySchedule, resumeToken string) (co
 	readErr := m.adapters[r.key.channel.Provider].Read(ctx, r.readRequest(ctx, attempt, credentials, resumeToken), attempt)
 	attempt.closeInput()
 	// retry оставляет непрозрачную позицию на сервере и отделяет её от произвольной ошибки адаптера.
-	var retry *core.ChatReadRetry
 	_ = errors.As(readErr, &retry)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	attempt.ingress.Store(nil)
 	r.attempt = nil
-	// wasConnected влияет только на сброс задержки, а не на счётчик попыток.
-	wasConnected := attempt.connected
+	// wasConnected отмечает подтверждённую подписку для итога чтения, сброса задержки и распознавания восстановления.
+	wasConnected = attempt.connected
 	if r.ctx.Err() == nil && !terminalReaderState(r.state) {
 		// reason берёт явную причину повтора или сохраняет уже подтверждённый статус адаптера.
-		reason := r.reason
+		reason = r.reason
 		if retry != nil && (retry.Reason == core.ChatReasonNetwork || retry.Reason == core.ChatReasonQuota) {
 			reason = retry.Reason
 		}
@@ -383,7 +400,24 @@ func (r *managedReader) readOnce(retries *retrySchedule, resumeToken string) (co
 		}
 		m.setReaderStatusLocked(r, core.ChatRetrying, reason)
 	}
-	return r.state, wasConnected, retry
+	return r.state, r.reason, wasConnected, retry
+}
+
+// logReadEnd записывает исход допущенной попытки operation. state и reason получены после
+// её завершения, connected отмечает принятую подписку до разрыва или остановки.
+func (r *managedReader) logReadEnd(operation context.Context, state core.ChatSourceState, reason core.ChatReason, connected bool) {
+	// level отделяет отказ от штатной остановки. result и detail объясняют исход этапа чтения.
+	level, result, detail := slog.LevelWarn, "failed", string(reason)
+	switch {
+	case operation.Err() != nil:
+		level, result, detail = slog.LevelInfo, "canceled", "canceled"
+	case state == core.ChatStopped || reason == core.ChatReasonEnded:
+		level, result = slog.LevelInfo, "stopped"
+	case connected:
+		result = "disconnected"
+	}
+	diagnostic.Event(operation, r.manager.logger, level, "chat_read_attempt", r.key.channel.Provider, "read",
+		slog.String("result", result), slog.String("state", string(state)), slog.String("reason", detail))
 }
 
 // credentials читает набор своего аккаунта. Для Twitch проверка продолжается после сверки
@@ -775,9 +809,10 @@ func (a *readerAttempt) Status(ctx context.Context, token core.ChatWorkerToken, 
 	if err != nil {
 		return err
 	}
-	defer m.mu.Unlock()
 	// terminal закрывает вход новых сообщений до появления конечного статуса в Hub.
 	terminal := terminalReaderState(state)
+	// firstConnection отмечает только первое принятое подтверждение в этой физической попытке.
+	firstConnection := state == core.ChatConnected && !a.connected
 	if terminal {
 		a.closeInput()
 		a.ingress.Store(nil)
@@ -798,6 +833,17 @@ func (a *readerAttempt) Status(ctx context.Context, token core.ChatWorkerToken, 
 	}
 	if terminal {
 		a.cancel()
+	}
+	m.mu.Unlock()
+	if firstConnection {
+		// result отличает первое подключение от восстановления после временного отказа.
+		result := "connected"
+		if a.recovering {
+			result = "restored"
+		}
+		// observed сохраняет поля попытки и присоединяет запись к сетевой стадии, если вызов статуса завершает её синхронно.
+		observed := diagnostic.ContinueStage(a.diagnostic, ctx)
+		diagnostic.Event(observed, m.logger, slog.LevelInfo, "chat_subscription", a.reader.key.channel.Provider, "read", slog.String("result", result))
 	}
 	return nil
 }

@@ -24,6 +24,13 @@ import (
 // завершение зарегистрировано в t.Cleanup.
 func integrationAPI(t *testing.T, f *sessionAcceptanceFixture) *api.API {
 	t.Helper()
+	return integrationAPIWithLogger(t, f, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+}
+
+// integrationAPIWithLogger позволяет прочитать журнал реального HTTP API, связанного с
+// менеджером фикстуры, и закрывает API при очистке t.
+func integrationAPIWithLogger(t *testing.T, f *sessionAcceptanceFixture, logger *slog.Logger) *api.API {
+	t.Helper()
 	// preparation предоставляет подготовку заглушек через интерфейс API, а ok подтверждает поддержку
 	// этого интерфейса фикстурой.
 	preparation, ok := f.config.Preparation.(api.Preparation)
@@ -31,7 +38,7 @@ func integrationAPI(t *testing.T, f *sessionAcceptanceFixture) *api.API {
 		t.Fatal("фикстура не предоставляет рабочий API подготовки")
 	}
 	// a объединяет реальные HTTP-маршруты фикстуры, а err сообщает об ошибке создания API.
-	a, err := api.New(api.Config{Core: f.service, Commands: f.manager, Fallback: preparation, Capabilities: api.ExecutableCapabilities{FFmpeg: filepath.Join(t.TempDir(), "missing-ffmpeg")}, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), Limits: api.Limits{JSONBytes: 16 << 10, UploadBytes: 1 << 20, UploadReadTimeout: time.Second, OperationTimeout: 2 * time.Second, ShutdownTimeout: 2 * time.Second, SSEClients: 2, SSEPageSize: 32, SSEFrameBytes: 128 << 10, SSEWriteTimeout: time.Second, SSEHeartbeat: time.Second}})
+	a, err := api.New(api.Config{Core: f.service, Commands: f.manager, Fallback: preparation, Capabilities: api.ExecutableCapabilities{FFmpeg: filepath.Join(t.TempDir(), "missing-ffmpeg")}, Logger: logger, Limits: api.Limits{JSONBytes: 16 << 10, UploadBytes: 1 << 20, UploadReadTimeout: time.Second, OperationTimeout: 2 * time.Second, ShutdownTimeout: 2 * time.Second, SSEClients: 2, SSEPageSize: 32, SSEFrameBytes: 128 << 10, SSEWriteTimeout: time.Second, SSEHeartbeat: time.Second}})
 	if err != nil {
 		t.Fatal(err)
 	}

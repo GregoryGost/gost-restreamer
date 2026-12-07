@@ -198,6 +198,9 @@ func (m *Manager) startSession(c core.CommandReceipt) {
 	// запуска.
 	startup, cancel := context.WithTimeout(node.ctx, m.config.StartupTimeout)
 	defer cancel()
+	// flushStartup переносит запись уже доказанных переходов за барьер готовности либо
+	// попытку компенсации. Синхронный вывод не расходует срок запуска Session.
+	startup, flushStartup := core.DeferCommandLogs(startup)
 	// f содержит точную попытку запуска Session; err сохраняет результаты выдачи, инициализации,
 	// барьера и успешного Complete.
 	f, err := m.issue(startup, c)
@@ -205,7 +208,10 @@ func (m *Manager) startSession(c core.CommandReceipt) {
 	node.fence = f
 	node.startReceipt = c
 	node.mu.Unlock()
+	// stage отличает отказ выдачи команды от отказа инициализации медиатракта.
+	stage := "startup_issue"
 	if err == nil {
+		stage = "startup_initialize"
 		err = node.initialize(startup)
 	}
 	if err != nil {
@@ -217,23 +223,29 @@ func (m *Manager) startSession(c core.CommandReceipt) {
 		node.mu.Unlock()
 		// cleanup ограничивает долговечное завершение отказавшей инициализации; stop отменяет
 		// контекст cleanup после операции.
-		cleanup, stop := m.operationContext()
-		m.log(node.retireExecution(cleanup), "retire_startup")
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(startup), m.config.OperationTimeout)
+		// retireErr сохраняет результат компенсации до вывода журнала.
+		retireErr := node.retireExecution(cleanup)
 		stop()
-		m.log(err, "startup")
+		flushStartup()
+		m.log(retireErr, "retire_startup")
+		m.logCommandError(startup, c, f, stage, err)
 		node.stop()
 		node.cleanup()
 		return
 	}
+	stage = "startup_barrier"
 	if err = node.barrier(startup); err == nil {
+		stage = "startup_complete"
 		// Feed ждёт завершения COMMIT и сверки неоднозначного результата под тем же мьютексом.
 		node.mu.Lock()
 		if node.closing || node.ctx.Err() != nil {
 			err = core.ErrStale
 		} else {
-			err = m.complete(startup, f, true, nil)
+			err = m.complete(startup, c, f, true, nil)
 		}
 		if err == nil && (node.ctx.Err() != nil || !node.owner.Valid()) {
+			stage = "startup_lease"
 			err = core.ErrStale
 		}
 		if err == nil {
@@ -251,10 +263,13 @@ func (m *Manager) startSession(c core.CommandReceipt) {
 		node.mu.Unlock()
 		// cleanup ограничивает долговечное завершение отказавшего барьера; stop отменяет
 		// контекст cleanup после операции.
-		cleanup, stop := m.operationContext()
-		m.log(node.retireExecution(cleanup), "retire_startup")
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(startup), m.config.OperationTimeout)
+		// retireErr сохраняет результат компенсации до вывода журнала.
+		retireErr := node.retireExecution(cleanup)
 		stop()
-		m.log(err, "startup_barrier")
+		flushStartup()
+		m.log(retireErr, "retire_startup")
+		m.logCommandError(startup, c, f, stage, err)
 		node.stop()
 		node.cleanup()
 		return
@@ -263,6 +278,7 @@ func (m *Manager) startSession(c core.CommandReceipt) {
 	node.finishStartup(nil)
 	m.commandFinished(c.ID)
 	m.signal()
+	flushStartup()
 	// ticker задаёт период сверки работающей Session и её выходов.
 	ticker := time.NewTicker(m.config.ReconcileInterval)
 	defer ticker.Stop()
@@ -701,11 +717,14 @@ func (n *sessionNode) cleanup() {
 func (n *sessionNode) cleanupWithContext(ctx context.Context) (result error) {
 	// registryErr сохраняет ошибку закрытия групп даже после их физического завершения.
 	var registryErr error
+	// flush выводит отложенные изменения квитанций после внешней очистки сессии и её выходов.
+	ctx, flush := core.DeferCommandLogs(core.WithCommandLogger(ctx, n.manager.config.Logger))
 	n.cleanupMu.Lock()
 	defer func() {
 		// Освобождает блокировку до синхронного вывода. Записывает отдельную ошибку реестра
 		// либо проверяет условия итоговой записи о штатной остановке.
 		n.cleanupMu.Unlock()
+		flush()
 		if registryErr != nil && !errors.Is(result, registryErr) {
 			n.logCleanupError(ctx, "registry_cleanup", registryErr)
 		}
@@ -867,7 +886,7 @@ func (n *sessionNode) retireExecution(ctx context.Context) error {
 	}
 	if cause != nil && f.Attempt > 0 {
 		// completeErr содержит отказ записи или подтверждения первоначального результата.
-		if completeErr := n.manager.complete(ctx, f, false, cause); completeErr != nil {
+		if completeErr := n.manager.complete(ctx, c, f, false, cause); completeErr != nil {
 			// current содержит точную квитанцию после отказа Complete; readErr сообщает,
 			// удалось ли отличить сохранённый результат от незавершённой записи.
 			current, readErr := n.manager.config.Core.GetReceipt(ctx, f.CommandID)

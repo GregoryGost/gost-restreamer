@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/GregoryGost/gost-restreamer/internal/chat/diagnostic"
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 )
 
@@ -61,6 +62,9 @@ func (m *Manager) ConnectVKVideoLive(ctx context.Context, request VKVideoLiveCon
 		return core.ChatAccount{}, core.ChatReasonNone, err
 	}
 	defer finish()
+	// flush выводит проверку и результат записи после освобождения допуска замены.
+	operation, flush := diagnostic.Stage(operation)
+	defer flush()
 	if err = m.checkAuthorizationTarget(operation, authorization); err != nil {
 		if errors.Is(err, core.ErrConflict) {
 			return core.ChatAccount{}, core.ChatReasonConfiguration, err
@@ -73,6 +77,7 @@ func (m *Manager) ConnectVKVideoLive(ctx context.Context, request VKVideoLiveCon
 		return core.ChatAccount{}, vkVideoLiveConnectReason(err), err
 	}
 	defer release()
+	operation = authorizationDiagnostic(operation, authorization.AccountID, writeID)
 	// bundle содержит проверенные реквизиты и app-токен. err исключает запись при неудачном обмене.
 	bundle, err := m.verifyVKVideoLive(operation, verifier, request.ClientID, request.ClientSecret)
 	if err != nil {
@@ -94,9 +99,15 @@ func validVKVideoLiveAuthorization(clientID, clientSecret string) bool {
 		!strings.ContainsRune(clientSecret, 0) && strings.TrimSpace(clientSecret) != ""
 }
 
-// verifyVKVideoLive ограничивает ручную проверку общим HTTP-бюджетом и сроком конечного запроса.
-// При заполнении бюджета сразу возвращает ErrBusy. Сетевой слот освобождается до вызова записи.
-func (m *Manager) verifyVKVideoLive(ctx context.Context, verifier vkVideoLiveCredentialVerifier, clientID, clientSecret string) (*core.ChatCredentialBundle, error) {
+// verifyVKVideoLive ограничивает ручную проверку реквизитов clientID и clientSecret через verifier
+// общим HTTP-бюджетом и сроком ctx. При заполнении бюджета сразу возвращает ErrBusy. Сетевой
+// слот освобождается до записи в журнал и сохранения проверенного bundle. err сообщает об отказе.
+func (m *Manager) verifyVKVideoLive(ctx context.Context, verifier vkVideoLiveCredentialVerifier, clientID, clientSecret string) (bundle *core.ChatCredentialBundle, err error) {
+	// flush оставляет вывод внешней авторизации либо выполняет его после проверки срока и освобождения слота.
+	ctx, flush := diagnostic.Stage(ctx)
+	defer flush()
+	// Запись результата выполняется после освобождения сетевого допуска, если он был получен.
+	defer func() { m.logCredentialsCheck(ctx, core.ChatVKVideoLive, vkVideoLiveConnectReason(err), err) }()
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()

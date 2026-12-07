@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"sync/atomic"
+	"time"
 
 	"github.com/GregoryGost/gost-restreamer/internal/core"
 )
@@ -95,11 +96,30 @@ func (c *obsConnection) completion(executionErr error, executionEnd obsConnectio
 	return obsConnectionError
 }
 
-// logOBSConnection записывает один исход с известными streamID, sessionID и leaseID. reason
-// описывает завершение обработки, executionErr содержит её ошибку, cleanupErr сообщает о сбое
-// отзыва или закрытия. Штатный исход повышается до ERROR при сбое освобождения ресурсов,
-// а первичная ошибка обработки сохраняется вместе с отдельным полем cleanup_error.
-func (s *Server) logOBSConnection(reason obsConnectionEnd, executionErr, cleanupErr error, streamID, sessionID, leaseID core.ID) {
+// logOBSHandshake пишет наблюдения об обработке сокета и допуске после завершения шагов с общим
+// дедлайном. Временные отметки описывают сетевые этапы, connectionID связывает их с итогом.
+func (s *Server) logOBSHandshake(ctx context.Context, connectionID string, streamID, sessionID core.ID, startedAt, admissionAt, admittedAt time.Time) {
+	if s.opts.Logger == nil {
+		return
+	}
+	s.opts.Logger.DebugContext(ctx, "obs_connection_started", "component", "rtmp", "operation", "handle",
+		"obs_connection_id", connectionID, "started_at", startedAt)
+	if !admissionAt.IsZero() {
+		s.opts.Logger.DebugContext(ctx, "obs_admission", "component", "rtmp", "operation", "admit",
+			"outcome", "started", "obs_connection_id", connectionID, "stream_id", streamID, "started_at", admissionAt)
+	}
+	if !admittedAt.IsZero() {
+		s.opts.Logger.InfoContext(ctx, "obs_admission", "component", "rtmp", "operation", "admit",
+			"outcome", "admitted", "obs_connection_id", connectionID, "stream_id", streamID, "session_id", sessionID,
+			"duration_ms", admittedAt.Sub(admissionAt).Milliseconds())
+	}
+}
+
+// logOBSConnection записывает один исход обработки connectionID. phase показывает последний этап
+// соединения; известные streamID, sessionID и leaseID уточняют его цель. reason описывает завершение,
+// executionErr содержит ошибку обработки, cleanupErr — отказ отзыва или закрытия. Штатное
+// завершение со сбоем освобождения ресурсов записывается на ERROR.
+func (s *Server) logOBSConnection(reason obsConnectionEnd, executionErr, cleanupErr error, connectionID, phase string, streamID, sessionID, leaseID core.ID) {
 	if s.opts.Logger == nil || executionErr == nil && cleanupErr == nil {
 		return
 	}
@@ -108,7 +128,10 @@ func (s *Server) logOBSConnection(reason obsConnectionEnd, executionErr, cleanup
 	// label содержит стабильное значение поля reason в итоговой записи.
 	label := "connection_error"
 	// attrs собирает общие поля исхода, известные идентификаторы и относящиеся к уровню ошибки.
-	attrs := []slog.Attr{slog.String("component", "rtmp"), slog.String("operation", "handle")}
+	attrs := []slog.Attr{
+		slog.String("component", "rtmp"), slog.String("operation", "handle"),
+		slog.String("obs_connection_id", connectionID), slog.String("phase", phase),
+	}
 	switch {
 	case reason != obsConnectionError && cleanupErr != nil:
 		label = "cleanup_error"
@@ -120,6 +143,9 @@ func (s *Server) logOBSConnection(reason obsConnectionEnd, executionErr, cleanup
 		attrs = append(attrs, slog.Any("error", executionErr))
 	case reason == obsLeaseRetired:
 		level, label = slog.LevelDebug, "lease_retired"
+		attrs = append(attrs, slog.Any("error", executionErr))
+	case phase == "admission" && cleanupErr == nil && (executionErr == core.ErrNotFound || executionErr == core.ErrNotReady):
+		level, label = slog.LevelWarn, "admission_rejected"
 		attrs = append(attrs, slog.Any("error", executionErr))
 	default:
 		attrs = append(attrs, slog.Any("error", executionErr))

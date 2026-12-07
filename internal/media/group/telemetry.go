@@ -190,12 +190,19 @@ func (g *Group) observeAttemptResult(binding *atomic.Pointer[attemptBinding]) fu
 			failure = result.CleanupErr
 		}
 		g.observeFFmpegCompletion(owner, failure, result.Stopped)
-		if owner.logger != nil && (result.Err != nil || result.CleanupErr != nil || result.DiagnosticErr != nil) {
-			if result.ExpectedStop && result.CleanupErr == nil && result.DiagnosticErr == nil {
-				owner.logger.Debug("ffmpeg_attempt", "operation", "attempt_result", "error", result.Err, "cleanup_error", result.CleanupErr, "diagnostic_error", result.DiagnosticErr, "stopped", result.Stopped)
-			} else {
-				owner.logger.Error("ffmpeg_attempt", "operation", "attempt_result", "error", result.Err, "cleanup_error", result.CleanupErr, "diagnostic_error", result.DiagnosticErr, "stopped", result.Stopped)
+		if owner.logger != nil {
+			// level и outcome описывают подтверждённое завершение, штатную отмену либо отказ.
+			level, outcome := slog.LevelInfo, "completed"
+			switch {
+			case result.CleanupErr != nil:
+				level, outcome = slog.LevelError, "cleanup_unconfirmed"
+			case result.ExpectedStop && result.DiagnosticErr == nil:
+				level, outcome = slog.LevelDebug, "canceled"
+			case result.Err != nil || result.DiagnosticErr != nil:
+				level, outcome = slog.LevelError, "failed"
 			}
+			owner.logger.Log(context.Background(), level, "ffmpeg_attempt", "operation", "attempt_result", "outcome", outcome,
+				"error", result.Err, "cleanup_error", result.CleanupErr, "diagnostic_error", result.DiagnosticErr, "stopped", result.Stopped)
 		}
 	}
 }

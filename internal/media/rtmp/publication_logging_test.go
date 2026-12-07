@@ -57,6 +57,124 @@ type publicationLogWriter func([]byte) (int, error)
 // Write передаёт p в обработчик проверки writer и возвращает его результат журналу.
 func (writer publicationLogWriter) Write(p []byte) (int, error) { return writer(p) }
 
+// TestOBSAdmissionCompletesBeforeDiagnosticWrite удерживает вывод успешного допуска.
+// Клиент уже должен получить Publish.Start, а Router должен наблюдать действующую публикацию.
+func TestOBSAdmissionCompletesBeforeDiagnosticWrite(t *testing.T) {
+	// f содержит настоящую SQLite, работающую Session и её маршрутизатор.
+	f := newIngestFixture(t)
+	// ctx ограничивает сценарий, cancel прерывает обработку и освобождает его срок.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// writing передаёт JSON успешного допуска до возврата Write, released разрешает этот возврат.
+	writing, released := make(chan map[string]any, 1), make(chan struct{})
+	// release освобождает получателя журнала ровно один раз, включая аварийный выход.
+	release := sync.OnceFunc(func() {
+		// Разрешает возврат задержанного Write.
+		close(released)
+	})
+	// sink передаёт штатный INFO через действующий обработчик. err сообщает об отказах сценария.
+	sink, err := logging.New(logging.Config{Level: slog.LevelInfo}, publicationLogWriter(func(p []byte) (int, error) {
+		// Выбирает подтверждённый допуск в JSON-строке p и удерживает вывод до проверок клиента и Router.
+		// record содержит одну разобранную строку журнала, err сообщает об ошибке её декодирования.
+		var record map[string]any
+		if err := json.Unmarshal(p, &record); err != nil {
+			return 0, err
+		}
+		if record["msg"] == "obs_admission" && record["outcome"] == "admitted" {
+			select {
+			case writing <- record:
+			default:
+				return 0, io.ErrShortWrite
+			}
+			<-released
+		}
+		return len(p), nil
+	}), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// server обслуживает одну реальную публикацию с прежними сроками согласования.
+	server, err := NewServer(Options{Limits: testLimits(), Core: f.svc, Route: ConventionalRoute, Logger: sink.Logger(), Feed: func(core.Session) (*media.Router, error) {
+		// Возвращает Router единственной авторизованной Session.
+		return f.router, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// serverConn и clientConn передают настоящий протокол внутри процесса без слушателя TCP.
+	serverConn, clientConn := net.Pipe()
+	// handled подтверждает выход Server.Handle. initialized передаёт результат ожидания Publish.Start.
+	handled, initialized := make(chan struct{}), make(chan error, 1)
+	// clientDone подтверждает выход горутины клиента независимо от чтения initialized.
+	clientDone := make(chan struct{})
+	// client выполняет штатный RTMP-обмен до подтверждения публикации.
+	client := &gortmplib.Client{
+		URL:     &url.URL{Scheme: "rtmp", Host: "localhost", Path: "/" + string(f.stream.ID), Fragment: f.stream.PublicationKey},
+		Publish: true,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			// Возвращает уже соединённый конец принадлежащего тесту транспорта.
+			return clientConn, nil
+		},
+	}
+	t.Cleanup(func() {
+		// Освобождает барьер и оба конца транспорта, затем присоединяет обработчик и клиент до закрытия JSON-получателя.
+		release()
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+		// cleanup задаёт независимый срок присоединения, stop освобождает таймер.
+		cleanup, stop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stop()
+		select {
+		case <-handled:
+		case <-cleanup.Done():
+			t.Error("обработчик не вернулся после закрытия сокетов и освобождения вывода")
+		}
+		select {
+		case <-clientDone:
+		case <-cleanup.Done():
+			t.Error("клиент не вернулся после закрытия сокета")
+		}
+		// err сообщает об ошибке физического вывода или его незавершённом закрытии.
+		if err := sink.Close(cleanup); err != nil {
+			t.Error(err)
+		}
+	})
+	go func() {
+		// Обслуживает тестовый сокет и подтверждает возврат после отзыва публикации.
+		defer close(handled)
+		_ = server.Handle(ctx, serverConn)
+	}()
+	go func() {
+		// Выполняет настоящий обмен RTMP и сообщает, получил ли клиент подтверждение.
+		defer close(clientDone)
+		initialized <- client.Initialize(ctx)
+	}()
+	select {
+	// record связывает пойманную запись с тем же потоком и запуском, что использует клиент.
+	case record := <-writing:
+		if record["level"] != "INFO" || record["stream_id"] != string(f.stream.ID) || record["session_id"] != string(f.session.SessionID) {
+			t.Fatalf("неверная принадлежность допуска: %v", record)
+		}
+	case <-ctx.Done():
+		t.Fatal("журнал не получил подтверждённый допуск OBS")
+	}
+	// ingress читает состояние Router, пока получатель журнала удерживает запись успешного допуска.
+	ingress := f.router.IngressSnapshot()
+	if !ingress.Connected || ingress.PublicationID == "" {
+		t.Fatalf("вывод начался до активации публикации: %+v", ingress)
+	}
+	select {
+	// err показывает, что настоящий клиент завершил Publish.Start до освобождения вывода.
+	case err := <-initialized:
+		if err != nil {
+			t.Fatalf("клиент не получил подтверждение во время занятого вывода: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("занятый вывод задержал Publish.Start клиента")
+	}
+	release()
+}
+
 // TestPublicationTerminationLogging проверяет записи штатного окончания, самопроизвольного EOF,
 // остановки входного сервера, отзыва допуска и ошибки очистки. В отдельном сценарии остановка
 // входа начинается после обнаружения ошибки соединения.
@@ -106,6 +224,8 @@ func TestPublicationTerminationLogging(t *testing.T) {
 			loggedEarly := false
 			// activatedLease содержит идентификатор допуска из журнала активации.
 			var activatedLease string
+			// startedConnection, admittedConnection и activatedConnection связывают проверяемые этапы одного сокета.
+			var startedConnection, admittedConnection, activatedConnection string
 			// sink предоставляет действующий JSON-обработчик, err сообщает об отказах сценария.
 			sink, err := logging.New(logging.Config{Level: slog.LevelDebug}, publicationLogWriter(func(p []byte) (int, error) {
 				// Запоминает допуск и проверяет состояние ресурсов в момент записи SequenceEnd.
@@ -115,13 +235,22 @@ func TestPublicationTerminationLogging(t *testing.T) {
 					Event string `json:"msg"`
 					// LeaseID связывает события одного допуска публикации.
 					LeaseID string `json:"lease_id"`
+					// ConnectionID связывает записи сокета ещё до появления допуска.
+					ConnectionID string `json:"obs_connection_id"`
+					// Outcome различает начало и подтверждённый итог допуска.
+					Outcome string `json:"outcome"`
 				}
 				// err сообщает об отказе разбора JSON перед сохранением строки.
 				if err := json.Unmarshal(p, &record); err != nil {
 					return 0, err
 				}
-				if record.Event == "obs_publication" {
-					activatedLease = record.LeaseID
+				switch {
+				case record.Event == "obs_connection_started":
+					startedConnection = record.ConnectionID
+				case record.Event == "obs_admission" && record.Outcome == "admitted":
+					admittedConnection = record.ConnectionID
+				case record.Event == "obs_publication":
+					activatedConnection, activatedLease = record.ConnectionID, record.LeaseID
 				}
 				if tc.reason == "sequence_end" && record.Event == "obs_connection" {
 					// current указывает на доставку, выданную до отправки SequenceEnd.
@@ -284,6 +413,11 @@ func TestPublicationTerminationLogging(t *testing.T) {
 			}
 			if record["stream_id"] != string(f.stream.ID) || record["session_id"] != string(f.session.SessionID) || activatedLease == "" || record["lease_id"] != activatedLease {
 				t.Fatalf("потеряна принадлежность итоговой записи: %v", record)
+			}
+			if startedConnection == "" || startedConnection != admittedConnection || startedConnection != activatedConnection ||
+				startedConnection != record["obs_connection_id"] || record["phase"] != "media" {
+				t.Fatalf("не связаны обработка сокета, допуск, активация и освобождение: start=%q admission=%q activation=%q итог=%v",
+					startedConnection, admittedConnection, activatedConnection, record)
 			}
 		})
 	}

@@ -506,33 +506,39 @@ func TestReadLogsEveryVKChatPublication(t *testing.T) {
 			if !slices.Equal(messageIDs, []string{"9007199254740995"}) {
 				t.Fatalf("Обработка входа изменила публичную ленту: %v", messageIDs)
 			}
+			assertVKSocketDiagnostics(t, output.Bytes(), level == slog.LevelDebug, false, false)
+			// records читает все строки JSON. receivedMessages сохраняет только входящие сообщения в исходном порядке.
+			records := json.NewDecoder(&output)
+			var receivedMessages []map[string]any
+			for records.More() {
+				// record содержит одну строку JSON для отбора входящих сообщений.
+				var record map[string]any
+				// err сообщает о повреждении строки JSON.
+				if err := records.Decode(&record); err != nil {
+					t.Fatal(err)
+				}
+				if record["msg"] == "chat_message_received" {
+					receivedMessages = append(receivedMessages, record)
+				}
+			}
 			if level == slog.LevelInfo {
-				if output.Len() != 0 {
+				if len(receivedMessages) != 0 {
 					t.Fatal("Записи о сообщениях появились при уровне INFO")
 				}
 				return
 			}
-			// records читает фактические строки журнала после завершения чтения.
-			records := json.NewDecoder(&output)
+			if len(receivedMessages) != 6 {
+				t.Fatalf("Получено %d записей о сообщениях вместо 6", len(receivedMessages))
+			}
 			// index соответствует позиции записи, payload хранит оригинальный JSON публикации.
 			for index, payload := range []string{pending, private, deleted, incompatible, public, shadow} {
-				// record содержит одну полученную запись журнала.
-				var record map[string]any
-				// decodeErr означает, что ожидаемая запись не поступила либо не читается.
-				if decodeErr := records.Decode(&record); decodeErr != nil {
-					t.Fatal(decodeErr)
-				}
+				// record содержит журнал входящего сообщения на проверяемой позиции.
+				record := receivedMessages[index]
 				if record["msg"] != "chat_message_received" || record["level"] != "DEBUG" || record["provider"] != string(core.ChatVKVideoLive) ||
 					record["stream_id"] != string(request.StreamID) || record["session_id"] != string(request.Key.Session.SessionID) ||
 					record["channel_id"] != fixtureChannelID || record["provider_message_id"] != []string{"pending", "private", "deleted", "", "9007199254740995", "shadow"}[index] || record["payload"] != payload {
 					t.Fatalf("Запись %d потеряла идентификаторы или исходную публикацию: %v", index, record)
 				}
-			}
-			// extra позволяет обнаружить записи о служебном или неизвестном событии.
-			var extra map[string]any
-			// decodeErr равен EOF по завершении ожидаемых записей.
-			if decodeErr := records.Decode(&extra); !errors.Is(decodeErr, io.EOF) {
-				t.Fatalf("Лишняя запись журнала: %v, %v", extra, decodeErr)
 			}
 		})
 	}
@@ -795,6 +801,9 @@ func TestReadRequiresMatchingAcknowledgements(t *testing.T) {
 						_, _, _ = conn.Read(ctx)
 					}
 				})
+			// output хранит сетевые стадии, включая неподходящее подтверждение.
+			var output bytes.Buffer
+			adapter.logger = slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug}))
 			// sink позволяет заметить преждевременную подписку в любой из фаз.
 			sink := newFixtureReadSink(t)
 			// ctx ограничивает проверку ответа, cancel завершает её при выходе.
@@ -808,6 +817,7 @@ func TestReadRequiresMatchingAcknowledgements(t *testing.T) {
 				t.Fatalf("Чужой ACK должен завершить попытку сетевым повтором, получено %v", err)
 			}
 			assertFixturePreSubscriptionFailure(t, sink)
+			assertVKSocketDiagnostics(t, output.Bytes(), true, wrongConnect, !wrongConnect)
 		})
 	}
 }
@@ -1036,6 +1046,9 @@ func TestReadCancellationClosesSocketAndJoinsStatus(t *testing.T) {
 			_, _, err := conn.Read(ctx)
 			socketClosed <- err
 		})
+	// output содержит обмены тихого чата без сообщений до штатной отмены.
+	var output bytes.Buffer
+	adapter.logger = slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	// ctx ограничивает время чтения, cancel моделирует отзыв попытки со стороны Manager.
 	ctx, cancel := context.WithTimeout(t.Context(), fixtureTimeout)
 	defer cancel()
@@ -1068,6 +1081,7 @@ func TestReadCancellationClosesSocketAndJoinsStatus(t *testing.T) {
 			t.Error("Штатная отмена не должна объявлять пробел или сетевой повтор")
 		}
 	}
+	assertVKSocketDiagnostics(t, output.Bytes(), true, false, false)
 }
 
 // TestReadRequestsFreshSocketTokenAfterExpiry проверяет новую выдачу после

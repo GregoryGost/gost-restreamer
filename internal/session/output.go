@@ -73,6 +73,9 @@ func (m *Manager) startOutput(c core.CommandReceipt) {
 	// startup ограничивает выдачу и готовность выхода единым сроком; stop освобождает таймер
 	// запуска.
 	startup, stop := context.WithTimeout(ctx, m.config.StartupTimeout)
+	// flushStartup выводит подтверждённые переходы после активации выхода либо компенсации.
+	// До этого передача тех же сведений через Core не блокирует работу под StartupTimeout.
+	startup, flushStartup := core.DeferCommandLogs(startup)
 	// f содержит точную попытку запуска выхода; err сохраняет результаты выдачи, подготовки,
 	// Complete и активации.
 	f, err := m.issue(startup, c)
@@ -132,7 +135,7 @@ func (m *Manager) startOutput(c core.CommandReceipt) {
 	node.publisher = prepared
 	node.mu.Unlock()
 	if err == nil {
-		err = m.complete(startup, f, true, nil)
+		err = m.complete(startup, c, f, true, nil)
 		succeeded = err == nil
 	}
 	if err == nil {
@@ -158,15 +161,27 @@ func (m *Manager) startOutput(c core.CommandReceipt) {
 		node.mu.Unlock()
 		// cleanup ограничивает точное долговечное завершение отказа запуска; finish отменяет
 		// контекст cleanup после операции.
-		cleanup, finish := m.operationContext()
+		cleanup, finish := context.WithTimeout(context.WithoutCancel(startup), m.config.OperationTimeout)
+		// completeErr содержит отказ записи неуспешного результата до попытки компенсации.
+		var completeErr error
 		if !succeeded {
-			m.log(m.complete(cleanup, f, false, err), "fail_output_start")
+			completeErr = m.complete(cleanup, c, f, false, err)
 		}
-		m.log(node.resolveFailure(cleanup, m), "compensate_output")
+		// compensationErr сохраняет результат компенсации до синхронного вывода.
+		compensationErr := node.resolveFailure(cleanup, m)
 		finish()
-		m.log(err, "output_start")
+		flushStartup()
+		m.log(completeErr, "fail_output_start")
+		m.log(compensationErr, "compensate_output")
+		// phase отделяет отказ после успешной квитанции от отказа во время запуска.
+		phase := "output_start"
+		if succeeded {
+			phase = "output_activate"
+		}
+		m.logCommandError(startup, c, f, phase, err)
 	} else {
 		m.commandFinished(c.ID)
+		flushStartup()
 		select {
 		case <-ctx.Done():
 		// result содержит окончательный исход уже активированного Publisher.
@@ -198,6 +213,9 @@ func (m *Manager) startOutput(c core.CommandReceipt) {
 // членство. После завершения физических ресурсов подтверждает разрешение на освобождение резерва,
 // освобождает его и закрывает наблюдателя; ошибки оставляют возможность повтора.
 func (n *outputNode) cleanup(ctx context.Context, m *Manager) error {
+	// flush выводит записи после внешней очистки либо передаёт их её вызывающему владельцу.
+	ctx, flush := core.DeferCommandLogs(core.WithCommandLogger(ctx, m.config.Logger))
+	defer flush()
 	n.cleanupMu.Lock()
 	defer n.cleanupMu.Unlock()
 	n.cancel()
@@ -296,7 +314,7 @@ func (n *outputNode) resolveFailure(ctx context.Context, m *Manager) error {
 		}
 		if current.Status != core.CommandSucceeded {
 			// completeErr содержит отказ записи или подтверждения первоначального результата запуска.
-			if completeErr := m.complete(ctx, n.fence, false, failure); completeErr == nil {
+			if completeErr := m.complete(ctx, current, n.fence, false, failure); completeErr == nil {
 				return nil
 			} else {
 				// current содержит квитанцию после отказа Complete; readErr сообщает, удалось ли
