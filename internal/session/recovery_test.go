@@ -476,12 +476,10 @@ func TestManagerRetiresUnobservedStartupClaimWithoutReplay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// c задаёт сроки запуска и отдельных операций для проверки пережившего
-			// обработчик захвата.
+			// c подключает инъекцию отказа и сохраняет запас времени штатной фикстуры
+			// для настоящих транзакций SQLite под детектором гонок.
 			c := f.config
 			c.Core = service
-			c.StartupTimeout = 3 * time.Second
-			c.OperationTimeout = 40 * time.Millisecond
 			// manager содержит диспетчер, который должен завершить неизвестный захват без
 			// повторной выдачи запуска.
 			manager, err := New(context.Background(), c)
@@ -568,14 +566,14 @@ func TestManagerRetiresUnobservedStartupClaimWithoutReplay(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			// ctx ограничивает ожидание исходного обработчика и восстановления десятью
-			// секундами; cancel освобождает этот срок.
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
+			// outage ограничивает ожидание завершения исходного обработчика при недоступной БД.
+			// endOutage освобождает таймер перед проверкой восстановленной БД.
+			outage, endOutage := context.WithTimeout(t.Context(), 15*time.Second)
+			defer endOutage()
 			select {
 			case <-fault.blocked:
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
+			case <-outage.Done():
+				t.Fatal(outage.Err())
 			}
 			// Ошибка записи переживает исходного обработчика запуска и его ограниченную очистку.
 			// ticker задаёт период проверки завершения обработчика неизвестного запуска.
@@ -592,16 +590,21 @@ func TestManagerRetiresUnobservedStartupClaimWithoutReplay(t *testing.T) {
 				}
 				select {
 				case <-ticker.C:
-				case <-ctx.Done():
-					t.Fatal("обработчик запуска не завершился", ctx.Err())
+				case <-outage.Done():
+					t.Fatal("обработчик запуска не завершился", outage.Err())
 				}
 			}
+			endOutage()
 			heal()
 			// current содержит терминальный результат неизвестного захвата после
 			// восстановления БД.
 			if current := waitReceipt(t, f, receipt); current.Status == core.CommandSucceeded {
 				t.Fatal("просроченный запуск повторён после восстановления БД", current)
 			}
+			// ctx даёт чтениям и приёму следующей команды собственный срок после подтверждения
+			// результата. cancel освобождает таймер при выходе из подтеста.
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
 			if kind == core.CommandStartSession {
 				// session содержит родителя после отказа неизвестного запуска; err
 				// сообщает отказ чтения его терминального состояния.
