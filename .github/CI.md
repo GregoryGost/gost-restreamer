@@ -14,8 +14,8 @@ CI разделён на два workflow:
 | Параметр | Значение |
 | --- | --- |
 | Платформа | Только Debian 13 (`trixie`), `linux/amd64`, `GOAMD64=v1`. |
-| Окружение | `ubuntu-24.04`, контейнер `golang:1.27.3-trixie`, `CGO_ENABLED=1`. |
-| Go / линтер | Go `1.27.3` из `go.mod`; `golangci-lint` `2.15.0` из `Makefile`. |
+| Окружение | `ubuntu-24.04`, контейнер `golang:1.27.4-trixie`, `CGO_ENABLED=1`. |
+| Go / линтер | Go `1.27.4` из `go.mod`; `golangci-lint` `2.15.0` из `Makefile`. |
 | Запуск сборки | Только `pull_request: closed` в `develop` или `main`, с `merged == true`; до слияния PR в `develop` работает отдельный `develop-pr-checks`. |
 | Версии | Закреплённый `GregoryGost/version-tagger v1.2.0`, локальный план и повторное использование версии commit. |
 | Конкурентность сборки | Общая группа двух веток, `cancel-in-progress: false`, `queue: max`; проверки PR используют отдельную группу на каждый PR с отменой устаревшего запуска. |
