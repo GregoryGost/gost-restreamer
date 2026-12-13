@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"math"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -25,14 +24,14 @@ import (
 	"google.golang.org/protobuf/types/dynamicpb"
 )
 
-// Read читает один серверный поток YouTube для req.Key.ChannelID. До первого
-// ответа действует срок подключения, затем чтением управляет ctx. Все вызовы
-// sink используют req.Token. Журнал получает элементы пакета до публикации.
-// При сетевом разрыве или отзыве допуска к пакету
-// ChatReadRetry возвращает позицию последнего обработанного пакета, если ctx
-// ещё действует. Новая попытка принадлежит Manager. readErr сохраняет локальный
-// исход чтения для журнала при закрытии физического RPC.
-func (a *Adapter) Read(ctx context.Context, req core.ChatReadRequest, sink core.ChatAdapterSink) (readErr error) {
+// streamRPCDeadline задаёт документированный срок одного вызова YouTube streamList.
+const streamRPCDeadline = 30 * time.Second
+
+// Read читает чат req.Key.ChannelID последовательными вызовами streamList на одном
+// соединении. При штатном завершении RPC продолжает с позиции обработанного пакета
+// и сохраняет подтверждённую подписку. При сбое Manager получает ChatReadRetry с
+// позицией, пока действует ctx. Все вызовы sink используют исходный req.Token.
+func (a *Adapter) Read(ctx context.Context, req core.ChatReadRequest, sink core.ChatAdapterSink) error {
 	if ctx == nil || sink == nil || req.Key.Provider != core.ChatYouTube ||
 		!validLiveChatID(req.Key.ChannelID) || !validResumeToken(req.ResumeToken) {
 		return core.ErrInvalid
@@ -52,7 +51,7 @@ func (a *Adapter) Read(ctx context.Context, req core.ChatReadRequest, sink core.
 	if err != nil {
 		return sink.Status(ctx, req.Token, core.ChatFailed, core.ChatReasonConfiguration)
 	}
-	// connection принадлежит только текущему Read, err сообщает об ошибке настройки клиента.
+	// connection обслуживает все последовательные RPC этого Read, err сообщает об ошибке настройки клиента.
 	connection, err := grpc.NewClient(a.grpcTarget,
 		grpc.WithTransportCredentials(a.grpcCredentials), grpc.WithDisableRetry(), grpc.WithDisableServiceConfig(),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(int(min(a.limits.UpstreamMessageBytes, uint64(math.MaxInt))))),
@@ -60,104 +59,117 @@ func (a *Adapter) Read(ctx context.Context, req core.ChatReadRequest, sink core.
 	if err != nil {
 		return sink.Status(ctx, req.Token, core.ChatFailed, core.ChatReasonConfiguration)
 	}
-	// logCtx связывает записи с читателем, started отсчитывает длительность RPC.
-	// Обе переменные устанавливаются только для диагностики на DEBUG.
-	var logCtx context.Context
+	// Функция освобождает транспорт при остановке чтения, в том числе после временного сбоя.
+	defer func() { _ = connection.Close() }()
+	if a.logger != nil && a.logger.Enabled(ctx, slog.LevelDebug) {
+		ctx = diagnostic.With(ctx, slog.String("stream_id", string(req.StreamID)),
+			slog.String("session_id", string(req.Key.Session.SessionID)), slog.String("account_id", string(req.Key.AccountID)),
+			slog.String("channel_id", req.Key.ChannelID))
+	}
+	// progress хранит общую позицию и подтверждение подписки между RPC этого чтения.
+	progress := streamProgress{resume: req.ResumeToken}
+	for ctx.Err() == nil {
+		req.ResumeToken = progress.resume
+		// continued разрешает открыть следующий RPC этого чтения. err сообщает итог при выходе.
+		continued, err := a.readStreamRPC(ctx, connection, method, req, sink, &progress)
+		if !continued {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// streamProgress хранит состояние подписки при последовательном открытии RPC.
+type streamProgress struct {
+	// resume содержит позицию последнего полностью обработанного пакета.
+	resume string
+	// confirmed отмечает принятое Manager подтверждение подписки.
+	confirmed bool
+}
+
+// readStreamRPC выполняет один RPC для req и продвигает progress после целого пакета.
+// continued обозначает штатный EOF, readErr содержит ошибку или указание Manager о повторе.
+// Срок RPC ограничивает сеть. Уже полученные данные передаются в sink под контекстом чтения ctx.
+func (a *Adapter) readStreamRPC(ctx context.Context, connection *grpc.ClientConn, method protoreflect.MethodDescriptor, req core.ChatReadRequest, sink core.ChatAdapterSink, progress *streamProgress) (continued bool, readErr error) {
+	// started отмечает начало вызова, когда включена диагностика на DEBUG.
 	var started time.Time
 	// rpcErr хранит исход gRPC до подстановки локальной причины отмены.
 	// failure содержит вычисленную для Manager причину и задержку.
 	var rpcErr error
 	var failure streamFailure
-	// connectTimeout отмечает отмену локальным таймером до первого ответа.
-	// endedByResponse отмечает завершение чата по данным платформы, даже без итогового статуса RPC.
-	var connectTimeout, endedByResponse bool
-	// Отложенная функция освобождает соединение на любом пути возврата и затем
-	// записывает исход, полученный при чтении RPC или обработке данных.
-	defer func() {
-		_ = connection.Close()
-		if logCtx != nil {
-			a.logStreamFinish(logCtx, time.Since(started), rpcErr, readErr, failure, connectTimeout, endedByResponse)
-		}
-	}()
+	// endedByResponse подтверждает завершение чата по содержимому пакета.
+	var endedByResponse bool
 	if a.logger != nil && a.logger.Enabled(ctx, slog.LevelDebug) {
-		logCtx = diagnostic.With(ctx, slog.String("stream_id", string(req.StreamID)),
-			slog.String("session_id", string(req.Key.Session.SessionID)), slog.String("account_id", string(req.Key.AccountID)),
-			slog.String("channel_id", req.Key.ChannelID))
-		a.logStreamStart(logCtx, req, credentials.Bundle.YouTube.APIKey)
+		a.logStreamStart(ctx, req, req.Credentials.Bundle.YouTube.APIKey)
 		started = time.Now()
+		// Запись завершения различает штатное продолжение, отказ и конец чата.
+		defer func() {
+			a.logStreamFinish(ctx, time.Since(started), rpcErr, readErr, failure, continued, endedByResponse)
+		}()
 	}
 
-	// rpcCtx обслуживает сетевой поток. cancel закрывает его при выходе,
-	// stopConnectTimer завершает ожидание первого сообщения без остановки RPC.
-	rpcCtx, cancel, stopConnectTimer := streamContext(ctx, a.limits.ConnectTimeout)
+	// rpcCtx ограничивает этот вызов целиком, cancel освобождает его перед следующим RPC.
+	rpcCtx, cancel := context.WithTimeout(ctx, streamRPCDeadline)
 	defer cancel()
-	defer stopConnectTimer()
-	rpcCtx = metadata.NewOutgoingContext(rpcCtx, metadata.Pairs(apiKeyHeader, credentials.Bundle.YouTube.APIKey))
-	// stream получает единственный ответный поток, err может содержать отказ до первого ответа.
+	rpcCtx = metadata.NewOutgoingContext(rpcCtx, metadata.Pairs(apiKeyHeader, req.Credentials.Bundle.YouTube.APIKey))
+	// stream получает один ответный поток, err может содержать отказ до первого ответа.
 	stream, err := startStream(rpcCtx, connection, method, req)
 	if err != nil {
 		rpcErr = err
-		connectTimeout = ctx.Err() == nil && rpcCtx.Err() != nil
-		failure, err = finishStreamFailure(ctx, req, sink, err, req.ResumeToken)
-		return err
+		failure, err = finishStreamFailure(ctx, req, sink, err, progress.resume)
+		return false, err
 	}
 
-	// resume хранит последнюю целиком обработанную позицию. confirmed показывает,
-	// что сервер принял подписку и срок установления уже снят.
-	resume := req.ResumeToken
-	confirmed := false
+	// firstResponse отмечает первый пакет текущего RPC для журнала.
+	firstResponse := true
 	for {
 		// response содержит только очередной пакет, ограниченный настройкой gRPC.
 		response := dynamicpb.NewMessage(method.Output())
 		// receiveErr сообщает о завершении RPC либо об ошибке чтения ответа.
 		receiveErr := stream.RecvMsg(response)
 		rpcErr = receiveErr
-		// received сохраняет факт доставки пакета независимо от состояния таймера первого ответа.
-		received := receiveErr == nil
-		if !confirmed {
-			stopConnectTimer()
-			if rpcCtx.Err() != nil {
-				connectTimeout = ctx.Err() == nil
-				receiveErr = rpcCtx.Err()
+		if receiveErr != nil {
+			// Штатно продолжается подтверждённая подписка. До первого пакета EOF требует повтора через Manager.
+			if errors.Is(receiveErr, io.EOF) && progress.confirmed && ctx.Err() == nil {
+				return true, nil
 			}
-			if received && logCtx != nil {
-				a.logFirstStreamResponse(logCtx, time.Since(started), response.ProtoReflect())
-			}
+			failure, err = finishStreamFailure(ctx, req, sink, receiveErr, progress.resume)
+			return false, err
 		}
-		if received && ingresslog.Enabled(ctx, a.logger) {
+		if firstResponse && !started.IsZero() {
+			a.logFirstStreamResponse(ctx, time.Since(started), response.ProtoReflect())
+		}
+		firstResponse = false
+		if ingresslog.Enabled(ctx, a.logger) {
 			a.logStreamBatch(ctx, req, response.ProtoReflect())
 		}
-		if receiveErr != nil {
-			failure, err = finishStreamFailure(ctx, req, sink, receiveErr, resume)
-			return err
-		}
-		if !confirmed {
+		if !progress.confirmed {
 			// statusErr сообщает об отказе Manager принять подтверждение точной попытки.
 			if statusErr := sink.Status(ctx, req.Token, core.ChatConnected, core.ChatReasonNone); statusErr != nil {
-				return statusErr
+				return false, statusErr
 			}
-			confirmed = true
+			progress.confirmed = true
 		}
-		// ended опирается на данные площадки о завершении чата. emitErr означает, что пакет не обработан целиком.
+		// ended подтверждает завершение чата. emitErr означает, что пакет не обработан целиком.
 		ended, emitErr := emitStreamBatch(ctx, req, sink, response.ProtoReflect())
 		if emitErr != nil {
 			// cancelErr показывает, что отменена сама попытка чтения.
 			if cancelErr := ctx.Err(); cancelErr != nil {
-				return cancelErr
+				return false, cancelErr
 			}
 			if errors.Is(emitErr, core.ErrStale) {
-				return &core.ChatReadRetry{ResumeToken: resume}
+				return false, &core.ChatReadRetry{ResumeToken: progress.resume}
 			}
-			return emitErr
+			return false, emitErr
 		}
 		// next обновляет позицию после принятия сообщения Hub или учёта потери.
 		// Отсутствующий либо чрезмерно большой токен оставляет прежнюю позицию.
 		if next := protobufString(response, "next_page_token"); next != "" && validResumeToken(next) {
-			resume = next
+			progress.resume = next
 		}
 		if ended {
 			endedByResponse = true
-			return sink.Status(ctx, req.Token, core.ChatFailed, core.ChatReasonEnded)
+			return false, sink.Status(ctx, req.Token, core.ChatFailed, core.ChatReasonEnded)
 		}
 	}
 }
@@ -190,30 +202,6 @@ func (a *Adapter) logStreamItem(ctx context.Context, req core.ChatReadRequest, i
 		return
 	}
 	ingresslog.Received(ctx, a.logger, req, messageID, logging.Binary("payload", data))
-}
-
-// streamContext создаёт дочерний контекст потока и таймер на timeout.
-// Вторая функция отменяет RPC. Третья останавливает таймер, когда приходит
-// первый ответ, либо дожидается уже начавшейся отмены. Обе вызываются при выходе.
-func streamContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc, func()) {
-	// ctx наследует отмену попытки, cancel прерывает в том числе блокирующий приём.
-	ctx, cancel := context.WithCancel(parent)
-	// timerDone закрывается сразу после отмены RPC по таймеру.
-	timerDone := make(chan struct{})
-	// timer ограничивает соединение и ожидание первого ответа одним интервалом.
-	// Его функция отменяет RPC, если срок истекает до остановки таймера.
-	timer := time.AfterFunc(timeout, func() {
-		cancel()
-		close(timerDone)
-	})
-	// stop ожидает только уже запущенную функцию таймера. Один вызов
-	// sync.OnceFunc обслуживает подтверждение и отложенное освобождение.
-	stop := sync.OnceFunc(func() {
-		if !timer.Stop() {
-			<-timerDone
-		}
-	})
-	return ctx, cancel, stop
 }
 
 // startStream открывает один StreamList на connection по схеме method.
@@ -333,8 +321,7 @@ type streamFailure struct {
 	invalidResume bool
 }
 
-// classifyStreamFailure выбирает безопасную причину по коду rpc и
-// типизированным деталям. EOF без признаков завершения допускает возобновление.
+// classifyStreamFailure выбирает безопасную причину отказа по коду rpc и типизированным деталям.
 func classifyStreamFailure(rpc *status.Status) streamFailure {
 	// failure по умолчанию разрешает восстановление после транспортного отказа.
 	failure := streamFailure{state: core.ChatRetrying, reason: core.ChatReasonNetwork}

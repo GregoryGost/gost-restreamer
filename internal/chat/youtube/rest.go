@@ -26,6 +26,10 @@ const (
 	restSearch restOperation = iota
 	// restSearchNext продолжает уже допущенный проход.
 	restSearchNext
+	// restSearchStartup начинает быстрый повтор после пустой выдачи при запуске источника.
+	restSearchStartup
+	// restSearchStartupNext запрашивает следующую страницу быстрого повтора.
+	restSearchStartupNext
 	// restVideos перепроверяет найденные видео с учётом общей квоты.
 	restVideos
 	// restKeyProbe проверяет полномочия через videos.list вне локальной квоты обнаружения.
@@ -33,7 +37,10 @@ const (
 )
 
 // search сообщает, что запрос относится к отдельной квоте search.list.
-func (o restOperation) search() bool { return o == restSearch || o == restSearchNext }
+func (o restOperation) search() bool { return o == restSearch || o == restSearchNext || o.startup() }
+
+// startup сообщает, что поисковая страница запрошена в пределах быстрого повтора.
+func (o restOperation) startup() bool { return o == restSearchStartup || o == restSearchStartupNext }
 
 // name возвращает имя метода YouTube, общее для страниц поиска и для обоих вариантов videos.list.
 func (o restOperation) name() string {
@@ -220,7 +227,7 @@ func (a *Adapter) getREST(ctx context.Context, operation restOperation, key stri
 	}
 	// page и ok отделяют успешный поиск без видео от пустых страниц других методов
 	// и от ответа без обязательного массива items.
-	if page, ok := result.(*restPage[searchItem]); observe && ok && operation == restSearch &&
+	if page, ok := result.(*restPage[searchItem]); observe && ok && (operation == restSearch || operation == restSearchStartup) &&
 		page.Items != nil && len(page.Items) == 0 && page.NextPageToken == "" {
 		exchange.Result = "empty"
 	}
@@ -334,7 +341,7 @@ func googleReason(operation restOperation, status int, reason string) restFailur
 		case "keyInvalid", "keyExpired", "API_KEY_INVALID", "API_KEY_EXPIRED":
 			return restFailure{reason: core.ChatReasonCredentials}
 		case "invalidPageToken":
-			if operation == restSearchNext {
+			if operation == restSearchNext || operation == restSearchStartupNext {
 				return restFailure{reason: core.ChatReasonNetwork}
 			}
 		}

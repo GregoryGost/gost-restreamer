@@ -17,8 +17,8 @@ import (
 // streamOperation обозначает метод LiveChatMessages.streamList в записях одной попытки.
 const streamOperation = "streamList"
 
-// logStreamStart записывает начало вызова и выбранные данные запроса до запуска
-// таймера первого ответа. req задаёт чат и позицию, key уйдёт в метаданных gRPC.
+// logStreamStart записывает начало вызова и выбранные данные запроса до установки
+// срока RPC. req задаёт чат и позицию, key уйдёт в метаданных gRPC.
 func (a *Adapter) logStreamStart(ctx context.Context, req core.ChatReadRequest, key string) {
 	diagnostic.Event(ctx, a.logger, slog.LevelDebug, "chat_provider_request", core.ChatYouTube, streamOperation,
 		slog.String("phase", "start"), slog.String("result", "started"), slog.Int64("duration_ms", 0),
@@ -43,11 +43,10 @@ func (a *Adapter) logFirstStreamResponse(ctx context.Context, elapsed time.Durat
 			slog.String("offline_at", protobufString(response, "offline_at"))))
 }
 
-// logStreamFinish записывает исход попытки после закрытия соединения. rpcErr
-// сохраняет ошибку gRPC, readErr — причину локального возврата. Признаки
-// connectTimeout и endedByResponse уточняют, чем остановлено чтение, если
-// итоговый статус ещё не получен или не объясняет остановку.
-func (a *Adapter) logStreamFinish(ctx context.Context, elapsed time.Duration, rpcErr, readErr error, failure streamFailure, connectTimeout, endedByResponse bool) {
+// logStreamFinish записывает исход одного RPC. rpcErr сохраняет ошибку gRPC,
+// readErr — причину локального возврата. continued отмечает штатное продолжение,
+// endedByResponse подтверждает окончание чата по данным платформы.
+func (a *Adapter) logStreamFinish(ctx context.Context, elapsed time.Duration, rpcErr, readErr error, failure streamFailure, continued, endedByResponse bool) {
 	if a.logger == nil || !a.logger.Enabled(ctx, slog.LevelDebug) {
 		return
 	}
@@ -60,10 +59,10 @@ func (a *Adapter) logStreamFinish(ctx context.Context, elapsed time.Duration, rp
 		result, reason = "canceled", "canceled"
 	case errors.Is(readErr, context.DeadlineExceeded):
 		result, reason = "timeout", "timeout"
-	case connectTimeout:
-		result, reason = "timeout", "connect_timeout"
-	case errors.Is(rpcErr, io.EOF):
-		result, reason = "disconnected", string(core.ChatReasonNetwork)
+	case continued:
+		result, reason = "completed", ""
+	case status.Code(rpcErr) == codes.DeadlineExceeded:
+		result, reason = "timeout", "rpc_timeout"
 	case reason == "":
 		reason = "local_failure"
 	}

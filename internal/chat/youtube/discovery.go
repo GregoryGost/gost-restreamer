@@ -98,6 +98,18 @@ func (a *Adapter) ValidateAPIKey(ctx context.Context, key string) (core.ChatReas
 // проверяет каждое найденное видео по текущим данным. Возвращает только полный
 // набор кандидатов. Один эфир без чата проверяется Manager отдельно через DiscoverBroadcast.
 func (a *Adapter) Discover(ctx context.Context, source core.ChatSource, credentials core.ChatCredentials) (core.ChatDiscovery, error) {
+	return a.discover(ctx, source, credentials, restSearch)
+}
+
+// RetryStartupSearch повторяет поиск после пустой выдачи в пределах стартовой серии Manager.
+// Обходит обычный интервал между проходами с учётом всех страниц и действующих запретов Google.
+func (a *Adapter) RetryStartupSearch(ctx context.Context, source core.ChatSource, credentials core.ChatCredentials) (core.ChatDiscovery, error) {
+	return a.discover(ctx, source, credentials, restSearchStartup)
+}
+
+// discover проверяет доступ source, выполняет поиск в режиме firstPage и подтверждает
+// найденные видео через videos.list. Возвращает только полный набор результатов.
+func (a *Adapter) discover(ctx context.Context, source core.ChatSource, credentials core.ChatCredentials, firstPage restOperation) (core.ChatDiscovery, error) {
 	// failure сообщает о несовместимой привязке или полномочиях, err — об отмене.
 	failure, err := checkDiscoveryInput(ctx, source, credentials)
 	if err != nil || failure.reason != core.ChatReasonNone {
@@ -109,7 +121,7 @@ func (a *Adapter) Discover(ctx context.Context, source core.ChatSource, credenti
 	// key берётся из уже проверенного набора для данного аккаунта.
 	key := credentials.Bundle.YouTube.APIKey
 	// ids содержит полный список уникальных ID поиска. failure и err отражают отказ всего прохода.
-	ids, failure, err := a.searchVideos(ctx, key, source.ChannelHint)
+	ids, failure, err := a.searchVideos(ctx, key, source.ChannelHint, firstPage)
 	if err != nil {
 		return core.ChatDiscovery{}, err
 	}
@@ -165,7 +177,9 @@ func (a *Adapter) Discover(ctx context.Context, source core.ChatSource, credenti
 
 	if len(result) == 0 {
 		// ChatDiscovery передаёт Manager срок нового прохода с учётом местного темпа поиска.
-		return core.ChatDiscovery{State: core.ChatDiscovering, Reason: core.ChatReasonNoBroadcast, RetryAfter: a.quota.searchDelay(a.now())}, nil
+		return core.ChatDiscovery{
+			State: core.ChatDiscovering, Reason: core.ChatReasonNoBroadcast, RetryAfter: a.quota.searchDelay(a.now()), SearchEmpty: len(ids) == 0,
+		}, nil
 	}
 	return broadcastDiscovery(result), nil
 }
@@ -226,12 +240,12 @@ func checkDiscoveryInput(ctx context.Context, source core.ChatSource, credential
 	return restFailure{}, nil
 }
 
-// searchVideos читает полный результат поиска. Повтор токена, неизвестная форма
+// searchVideos начинает полный поиск в режиме firstPage. Повтор токена, неизвестная форма
 // страницы или превышение границы запрещают использовать уже полученные ID.
-func (a *Adapter) searchVideos(ctx context.Context, key, channelID string) ([]string, restFailure, error) {
+func (a *Adapter) searchVideos(ctx context.Context, key, channelID string, firstPage restOperation) ([]string, restFailure, error) {
 	// retry содержит срок до возможного допуска следующего полного прохода.
-	if retry := a.quota.beginSearch(a.now(), a.limits.ReconnectMinBackoff); retry > 0 {
-		a.logLocalQuota(ctx, restSearch, retry)
+	if retry := a.quota.beginSearch(a.now(), a.limits.ReconnectMinBackoff, firstPage); retry > 0 {
+		a.logLocalQuota(ctx, firstPage, retry)
 		return nil, restFailure{reason: core.ChatReasonQuota, retryAfter: retry}, nil
 	}
 	defer a.quota.finishSearch()
@@ -245,8 +259,11 @@ func (a *Adapter) searchVideos(ctx context.Context, key, channelID string) ([]st
 	seenIDs := make(map[string]struct{}, searchPageSize)
 	// seenTokens обнаруживает цикл прежде, чем будет сделан повторный запрос.
 	seenTokens := make(map[string]struct{}, searchPageLimit)
-	// operation отличает допуск первого запроса от последующих страниц.
-	operation := restSearch
+	// operation применяет правила допуска текущей страницы. nextPage сохраняет режим поиска при пагинации.
+	operation, nextPage := firstPage, restSearchNext
+	if firstPage == restSearchStartup {
+		nextPage = restSearchStartupNext
+	}
 	// index ограничивает число фактически запрошенных страниц.
 	for index := range searchPageLimit {
 		// page содержит одну страницу поисковых ссылок и возможный токен продолжения.
@@ -286,7 +303,7 @@ func (a *Adapter) searchVideos(ctx context.Context, key, channelID string) ([]st
 		}
 		seenTokens[token] = struct{}{}
 		params.Set("pageToken", token)
-		operation = restSearchNext
+		operation = nextPage
 	}
 	return nil, restFailure{reason: core.ChatReasonLimit}, nil
 }
@@ -339,6 +356,7 @@ func (a *Adapter) incompleteSearch(failure restFailure) core.ChatDiscovery {
 	// result содержит классифицированный отказ и минимум расписания, включая местный темп и квоту.
 	result := failure.discovery()
 	if result.State == core.ChatRetrying {
+		result.StartupRetryAfter = failure.retryAfter
 		result.RetryAfter = max(result.RetryAfter, a.quota.searchDelay(a.now()))
 	}
 	return result
