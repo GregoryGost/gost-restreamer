@@ -36,14 +36,14 @@ type projectQuota struct {
 	videoBlocked  time.Time
 }
 
-// beginSearch резервирует единственный полный проход. Если другая попытка ещё
-// выполняется, следующий вызов вернётся в Manager с задержкой вместо ожидания под слотом.
-func (q *projectQuota) beginSearch(now time.Time, fallback time.Duration) time.Duration {
+// beginSearch резервирует единственный полный проход в режиме firstPage на момент now.
+// При занятом допуске возвращает Manager паузу не короче fallback.
+func (q *projectQuota) beginSearch(now time.Time, fallback time.Duration, firstPage restOperation) time.Duration {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.resetDayLocked(now)
 	// delay содержит текущую обязательную паузу между проходами.
-	delay := q.delayLocked(now, restSearch)
+	delay := q.delayLocked(now, firstPage)
 	if q.searching {
 		return max(delay, fallback)
 	}
@@ -100,8 +100,10 @@ func (q *projectQuota) delayLocked(now time.Time, operation restOperation) time.
 	return max(until.Sub(now), 0)
 }
 
-// take учитывает попытку перед отправкой. Продолжение уже допущенного поиска обходит
-// только темп первого запроса. Проверка ключа не расходует локальный бюджет обнаружения.
+// take учитывает попытку operation перед отправкой. Каждая поисковая страница
+// расходует единицу суточной квоты. Быстрые повторы оставляют обычный интервал
+// после последнего запроса и сохраняют более поздний уже назначенный срок.
+// Проверка ключа выполняется вне локального бюджета обнаружения.
 func (q *projectQuota) take(now time.Time, operation restOperation) time.Duration {
 	if operation == restKeyProbe {
 		return 0
@@ -115,10 +117,17 @@ func (q *projectQuota) take(now time.Time, operation restOperation) time.Duratio
 	}
 	if operation.search() {
 		q.searchUsed++
-		if q.nextSearch.Before(now) {
-			q.nextSearch = now
+		if operation.startup() {
+			// after сохраняет обычный интервал после последнего запроса стартовой серии.
+			if after := now.Add(searchPace); after.After(q.nextSearch) {
+				q.nextSearch = after
+			}
+		} else {
+			if q.nextSearch.Before(now) {
+				q.nextSearch = now
+			}
+			q.nextSearch = q.nextSearch.Add(searchPace)
 		}
-		q.nextSearch = q.nextSearch.Add(searchPace)
 	} else {
 		q.videoUsed++
 	}

@@ -191,15 +191,14 @@ func youtubeLogString(t *testing.T, record map[string]any, key string) string {
 	return value
 }
 
-// assertYouTubeStreamDiagnostics проверяет границы настоящего gRPC-вызова.
-// Исходный пакет без зрительских сообщений подтверждает приём. EOF даёт код OK
-// на уровне gRPC, но для чтения означает разрыв и возобновление с курсора.
+// assertYouTubeStreamDiagnostics проверяет штатный EOF первого RPC и сетевой
+// отказ следующего. Запрос продолжения несёт позицию последнего пакета.
 func assertYouTubeStreamDiagnostics(t *testing.T, output []byte, level slog.Level) {
 	t.Helper()
-	// records читает законченный журнал одной физической подписки.
+	// records читает законченный журнал двух RPC одной подписки.
 	records := json.NewDecoder(bytes.NewReader(output))
 	// want задаёт фазы жизненного цикла до, во время и после обмена.
-	want := []string{"start", "first_response", "finish"}
+	want := []string{"start", "first_response", "finish", "start", "finish"}
 	// i продвигается при каждой записи фактического gRPC-вызова.
 	var i int
 	for records.More() {
@@ -228,7 +227,12 @@ func assertYouTubeStreamDiagnostics(t *testing.T, output []byte, level slog.Leve
 			metadata := youtubeLogObject(t, request, "metadata")
 			// key и ok подтверждают исходную форму метаданных gRPC.
 			key, ok := metadata["x-goog-api-key"].([]any)
-			if event["result"] != "started" || request["live_chat_id"] != fixtureChatID || request["page_token"] != "" ||
+			// pageToken отсутствует в первом запросе и продолжает со второго пакета в следующем RPC.
+			pageToken := ""
+			if i == 3 {
+				pageToken = "next"
+			}
+			if event["result"] != "started" || request["live_chat_id"] != fixtureChatID || request["page_token"] != pageToken ||
 				!strings.HasSuffix(youtubeLogString(t, request, "method"), "/StreamList") || !ok || len(key) != 1 || key[0] != fixtureAPIKey {
 				t.Fatalf("Журнал не сохранил отправленные поля gRPC: %v", event)
 			}
@@ -240,8 +244,11 @@ func assertYouTubeStreamDiagnostics(t *testing.T, output []byte, level slog.Leve
 				t.Fatalf("Журнал первого ответа не соответствует тихому подтверждению: %v", event)
 			}
 		case "finish":
-			if event["result"] != "disconnected" || event["grpc_code"] != "OK" || event["reason"] != "network" {
-				t.Fatalf("Журнал завершения не различает итог RPC и потерю подписки: %v", event)
+			if i == 2 && (event["result"] != "completed" || event["grpc_code"] != "OK" || event["reason"] != "") {
+				t.Fatalf("Штатное завершение RPC записано неверно: %v", event)
+			}
+			if i == 4 && (event["result"] != "failed" || event["grpc_code"] != "Unavailable" || event["reason"] != "network") {
+				t.Fatalf("Сбой продолжения RPC записан неверно: %v", event)
 			}
 		}
 		i++

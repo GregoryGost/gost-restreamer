@@ -357,6 +357,13 @@ type ChatBroadcastResolver interface {
 	DiscoverBroadcast(ctx context.Context, source ChatSource, credentials ChatCredentials, videoID string) (ChatDiscovery, error)
 }
 
+// ChatStartupSearcher позволяет Manager повторить пустой поиск при запуске источника.
+type ChatStartupSearcher interface {
+	// RetryStartupSearch выполняет один полный поиск с обычным учётом суточной квоты.
+	// Manager вызывает его только в пределах стартовой серии после пустой выдачи.
+	RetryStartupSearch(ctx context.Context, source ChatSource, credentials ChatCredentials) (ChatDiscovery, error)
+}
+
 // ChatBroadcast содержит публичного кандидата текущего YouTube discovery без постоянного выбора.
 type ChatBroadcast struct {
 	// VideoID идентифицирует видео, разрешённое для выбора из текущего набора.
@@ -381,6 +388,10 @@ type ChatDiscovery struct {
 	Reason ChatReason
 	// RetryAfter сохраняет более строгий интервал площадки, применяемый до нового обнаружения.
 	RetryAfter time.Duration
+	// SearchEmpty подтверждает, что полный поиск завершился без результатов ещё до проверки кандидатов.
+	SearchEmpty bool
+	// StartupRetryAfter содержит обязательную паузу в стартовой серии до учёта обычного темпа поиска.
+	StartupRetryAfter time.Duration
 }
 
 // ChatAuthorizationRequest начинает новую RAM-попытку; набор передаётся только серверному owner.

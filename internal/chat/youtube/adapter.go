@@ -31,6 +31,8 @@ var (
 	_ core.ChatAdapterPort = (*Adapter)(nil)
 	// Проверка ChatBroadcastResolver сохраняет способность перепроверять выбранное видео.
 	_ core.ChatBroadcastResolver = (*Adapter)(nil)
+	// Проверка ChatStartupSearcher сохраняет возможность быстро повторить пустой поиск при запуске.
+	_ core.ChatStartupSearcher = (*Adapter)(nil)
 )
 
 // Adapter проверяет ключ, обнаруживает эфиры и открывает gRPC-чтение публичного чата.

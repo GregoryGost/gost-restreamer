@@ -60,8 +60,10 @@ type publicationImages struct {
 type publicationPart struct {
 	// Type выбирает text, smile, mention или link.
 	Type string `json:"type"`
-	// Content содержит видимый текст обычного или ссылочного фрагмента.
+	// Content содержит обычный текст, подпись ссылки или строковую оболочку текстового блока.
 	Content string `json:"content"`
+	// Modificator хранит необязательную метку границы блока в исходном JSON.
+	Modificator json.RawMessage `json:"modificator"`
 	// ID содержит исходный идентификатор эмодзи.
 	ID json.RawMessage `json:"id"`
 	// Name содержит текстовый эквивалент эмодзи.
@@ -117,8 +119,14 @@ func normalizePublication(raw json.RawMessage, channelID string) (core.ChatIncom
 	}
 	// text объединяет видимые фрагменты в исходном порядке.
 	var text strings.Builder
-	// fragment содержит очередной фрагмент VK.
-	for _, fragment := range data.Parts {
+	// index и fragment задают фрагмент VK и его положение перед возможным маркером конца блока.
+	for index, fragment := range data.Parts {
+		if fragment.Type == "text" && index+1 < len(data.Parts) && data.Parts[index+1].endsTextBlock() {
+			// modifier и valid проверяют, что у начала блока нет другой метки оформления.
+			if modifier, valid := fragment.textModifier(); valid && modifier == "" {
+				fragment.Content = blockText(fragment.Content)
+			}
+		}
 		// part содержит поддерживаемую проекцию. ok отличает её от неизвестного типа или пустого фрагмента.
 		part, ok := fragment.normalize()
 		if !ok {
@@ -145,6 +153,49 @@ func normalizePublication(raw json.RawMessage, channelID string) (core.ChatIncom
 	}
 	message.Text = text.String()
 	return message, len(message.Parts) != 0
+}
+
+// endsTextBlock узнаёт отдельный пустой фрагмент, которым VK завершает текстовый блок.
+func (f publicationPart) endsTextBlock() bool {
+	if f.Type != "text" || f.Content != "" {
+		return false
+	}
+	// modifier и valid отличают строковый маркер от прочих метаданных фрагмента.
+	modifier, valid := f.textModifier()
+	return valid && modifier == "BLOCK_END"
+}
+
+// textModifier читает строковую метку VK. Пропущенная метка или null означает
+// пустое значение. Другие типы отключают разбор блока, оставляя исходный текст.
+func (f publicationPart) textModifier() (string, bool) {
+	if len(f.Modificator) == 0 {
+		return "", true
+	}
+	// modifier содержит распознанную строку, err отмечает неподдерживаемый тип.
+	var modifier string
+	err := json.Unmarshal(f.Modificator, &modifier)
+	return modifier, err == nil
+}
+
+// blockText читает видимый текст из неформатированного блока content.
+// При другой форме возвращает исходную строку. Вложенный текст читается дословно.
+func blockText(content string) string {
+	// fields принимает позиционные поля блока. Типы проверяются до извлечения текста.
+	var fields []json.RawMessage
+	if json.Unmarshal([]byte(content), &fields) != nil || len(fields) != 3 || string(fields[1]) != `"unstyled"` {
+		return content
+	}
+	// ranges принимает массив диапазонов оформления. Из журнала подтверждён только пустой массив.
+	var ranges []json.RawMessage
+	if json.Unmarshal(fields[2], &ranges) != nil || ranges == nil || len(ranges) != 0 || fields[0][0] != '"' {
+		return content
+	}
+	// visible содержит исходный текст зрителя после снятия одной оболочки VK.
+	var visible string
+	if json.Unmarshal(fields[0], &visible) != nil {
+		return content
+	}
+	return visible
 }
 
 // normalize преобразует поддерживаемый f в текст либо эмодзи. Некорректный

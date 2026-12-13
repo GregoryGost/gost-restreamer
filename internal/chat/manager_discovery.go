@@ -42,6 +42,12 @@ type discoveryVideo struct {
 	explicit bool
 }
 
+// youtubeStartupSearchOffsets задаёт сроки повторов от первой пустой выдачи поиска YouTube.
+var youtubeStartupSearchOffsets = [...]time.Duration{10 * time.Second, 30 * time.Second, 60 * time.Second}
+
+// chatDiscoveryFunc выполняет один сетевой шаг обнаружения с полномочиями источника.
+type chatDiscoveryFunc func(context.Context, core.ChatSource, core.ChatCredentials) (core.ChatDiscovery, error)
+
 // startDiscoveryLocked занимает слот, копирует исходную конфигурацию и запускает отдельное обнаружение.
 func (m *Manager) startDiscoveryLocked(member *managedSource) {
 	member.discoveryStarted = true
@@ -77,35 +83,86 @@ func (m *Manager) discover(member *managedSource, source core.ChatSource, adapte
 	}()
 	// resolver доступен адаптерам, которые могут проверять известное видео без нового поиска.
 	resolver, _ := adapter.(core.ChatBroadcastResolver)
+	// searcher разрешает стартовые повторы. firstEmptyAt отмечает пустую выдачу,
+	// startupIndex указывает следующий срок серии после уже запланированных повторов.
+	searcher, _ := adapter.(core.ChatStartupSearcher)
+	var firstEmptyAt time.Time
+	startupIndex := 0
 	for member.ctx.Err() == nil {
 		if !retries.waitForSlot(ctx) {
 			return
 		}
 		ctx = m.attemptDiagnostic(scope)
 		m.reportDiscovery(ctx, member, core.ChatDiscovering, core.ChatReasonNone)
+		// lookup выбирает обычный поиск, быструю попытку либо перепроверку известного видео.
+		lookup := adapter.Discover
+		if resolver != nil && video.id != "" {
+			// Перепроверка использует video.id этого поколения до обработки нового результата.
+			lookup = func(ctx context.Context, source core.ChatSource, credentials core.ChatCredentials) (core.ChatDiscovery, error) {
+				return resolver.DiscoverBroadcast(ctx, source, credentials, video.id)
+			}
+		} else if searcher != nil && startupIndex != 0 {
+			lookup = searcher.RetryStartupSearch
+		}
 		// found содержит проверяемое обнаружение, err сообщает о временном отказе либо отсутствии доступа.
-		found, err := m.discoverOnce(ctx, member, source, adapter, resolver, video.id, retries)
+		found, err := m.discoverOnce(ctx, member, source, lookup, retries)
 		if member.ctx.Err() != nil {
 			return
 		}
+		// reason объясняет следующий запрос в журнале планировщика.
+		var reason string
 		if err != nil {
-			// state и reason сообщают о причине безопасным типизированным значением.
-			state, reason := credentialStatus(err)
-			m.reportDiscovery(ctx, member, state, reason)
+			// state и cause сообщают о причине безопасным типизированным значением.
+			state, cause := credentialStatus(err)
+			m.reportDiscovery(ctx, member, state, cause)
+			if terminalReaderState(state) {
+				return
+			}
 			// delay сохраняет ограничения поиска канала и проверки полномочий.
 			delay := found.RetryAfter
 			// retry содержит безопасный интервал, указанный на границе полномочий.
 			if retry := credentialRetry(err); retry != nil {
 				delay = max(delay, retry.RetryAfter)
 			}
-			if terminalReaderState(state) || !retries.wait(ctx, string(reason), delay) {
+			found = core.ChatDiscovery{RetryAfter: delay, StartupRetryAfter: delay}
+			reason = string(cause)
+		} else {
+			// repeat разрешает новый запрос после применения результата.
+			var repeat bool
+			repeat, reason = m.useDiscovery(ctx, member, source.Provider, found, &video, resolver != nil)
+			if !repeat {
 				return
 			}
-			continue
 		}
-		// repeat разрешает новый запрос, reason объясняет связанную с ним задержку.
-		repeat, reason := m.useDiscovery(ctx, member, source.Provider, found, &video, resolver != nil)
-		if !repeat || !retries.wait(ctx, reason, found.RetryAfter) {
+		if video.id != "" {
+			searcher = nil
+		}
+		if searcher != nil && firstEmptyAt.IsZero() && found.SearchEmpty && reason == string(core.ChatReasonNoBroadcast) {
+			firstEmptyAt = time.Now()
+		}
+		if searcher != nil && !firstEmptyAt.IsZero() {
+			// earliest учитывает обязательную паузу и исключает уже пропущенные сроки.
+			earliest := time.Now().Add(found.StartupRetryAfter)
+			// slotAt указывает первый срок, который позволяет общее ограничение попыток.
+			if slotAt := retries.nextSlotAt(); slotAt.After(earliest) {
+				earliest = slotAt
+			}
+			for startupIndex < len(youtubeStartupSearchOffsets) && firstEmptyAt.Add(youtubeStartupSearchOffsets[startupIndex]).Before(earliest) {
+				startupIndex++
+			}
+			if startupIndex < len(youtubeStartupSearchOffsets) {
+				// delay ждёт следующего срока серии после освобождения сетевого слота.
+				delay := time.Until(firstEmptyAt.Add(youtubeStartupSearchOffsets[startupIndex]))
+				startupIndex++
+				logChatRetry(ctx, m.logger, source.Provider, "discover", "startup", reason, delay, found.StartupRetryAfter)
+				if !waitRetry(ctx, delay) {
+					return
+				}
+				continue
+			}
+			searcher = nil
+		}
+		if !retries.wait(ctx, reason, found.RetryAfter) {
 			return
 		}
 	}
@@ -119,11 +176,11 @@ func (m *Manager) finishDiscovery() {
 	m.scheduleSourcesLocked()
 }
 
-// discoverOnce получает полномочия и выполняет обнаружение в одном конечном бюджете.
+// discoverOnce получает полномочия и выполняет lookup в одном конечном бюджете.
 // После раннего HTTP 401 от VK Видео Live слот запроса уже свободен. Метод проверяет исходный
 // допуск, восстанавливает полномочия и повторяет запрос один раз с тем же ограничением времени.
 // Задержка первого 401 сохраняется, если понадобится новая плановая попытка.
-func (m *Manager) discoverOnce(ctx context.Context, member *managedSource, source core.ChatSource, adapter core.ChatAdapterPort, resolver core.ChatBroadcastResolver, videoID string, retries *retrySchedule) (core.ChatDiscovery, error) {
+func (m *Manager) discoverOnce(ctx context.Context, member *managedSource, source core.ChatSource, lookup chatDiscoveryFunc, retries *retrySchedule) (core.ChatDiscovery, error) {
 	if !m.lockSourceAdmission(member.ctx, member) {
 		return core.ChatDiscovery{}, member.ctx.Err()
 	}
@@ -142,7 +199,7 @@ func (m *Manager) discoverOnce(ctx context.Context, member *managedSource, sourc
 		return core.ChatDiscovery{}, err
 	}
 	// found принимает результат обнаружения, err отличает ранний отказ токена от других ошибок.
-	found, err := m.discoverWithCredentials(limited, member, source, adapter, resolver, videoID, credentials)
+	found, err := m.discoverWithCredentials(limited, member, source, lookup, credentials)
 	if source.Provider != core.ChatVKVideoLive || !errors.Is(err, core.ErrChatAppTokenRejected) {
 		return found, err
 	}
@@ -160,15 +217,15 @@ func (m *Manager) discoverOnce(ctx context.Context, member *managedSource, sourc
 	if err != nil {
 		return core.ChatDiscovery{RetryAfter: delay}, err
 	}
-	found, err = m.discoverWithCredentials(limited, member, source, adapter, resolver, videoID, credentials)
+	found, err = m.discoverWithCredentials(limited, member, source, lookup, credentials)
 	found.RetryAfter = max(found.RetryAfter, delay)
 	return found, err
 }
 
 // discoverWithCredentials проверяет набор и получает HTTP-слот под сроком ctx.
 // Если во время ожидания слота допуск исходного источника изменился, метод освобождает слот
-// перед ожиданием барьера. Известный videoID используется resolver вместо общего поиска.
-func (m *Manager) discoverWithCredentials(ctx context.Context, member *managedSource, source core.ChatSource, adapter core.ChatAdapterPort, resolver core.ChatBroadcastResolver, videoID string, credentials core.ChatCredentials) (core.ChatDiscovery, error) {
+// перед ожиданием барьера. lookup выполняет уже выбранный шаг после получения допуска.
+func (m *Manager) discoverWithCredentials(ctx context.Context, member *managedSource, source core.ChatSource, lookup chatDiscoveryFunc, credentials core.ChatCredentials) (core.ChatDiscovery, error) {
 	if credentials.AccountID != source.AccountID || credentials.Provider != source.Provider || credentials.Validate() != nil {
 		return core.ChatDiscovery{}, core.ErrInvalid
 	}
@@ -184,10 +241,7 @@ func (m *Manager) discoverWithCredentials(ctx context.Context, member *managedSo
 			m.mu.Unlock()
 			// Функция освобождает сетевой слот после фактического возврата адаптера.
 			defer func() { <-m.discoverSlots }()
-			if resolver != nil && videoID != "" {
-				return resolver.DiscoverBroadcast(ctx, source, credentials, videoID)
-			}
-			return adapter.Discover(ctx, source, credentials)
+			return lookup(ctx, source, credentials)
 		}
 		m.mu.Unlock()
 		<-m.discoverSlots
@@ -201,7 +255,7 @@ func (m *Manager) discoverWithCredentials(ctx context.Context, member *managedSo
 func (m *Manager) useDiscovery(ctx context.Context, member *managedSource, provider core.ChatProvider, found core.ChatDiscovery, video *discoveryVideo, supportsResolution bool) (bool, string) {
 	// choices содержит ограниченные проверенные варианты, ok подтверждает соблюдение входного бюджета.
 	choices, ok := boundedBroadcasts(found.Broadcasts, min(m.limits.SnapshotMetadataBytes, m.limits.UpstreamHTTPBytes))
-	if !ok || found.RetryAfter < 0 || found.State != "" && found.State.Validate() != nil || found.Reason.Validate() != nil || found.ChannelID != "" && !validDiscoveryID(found.ChannelID) || provider != core.ChatYouTube && len(choices) > 0 {
+	if !ok || found.RetryAfter < 0 || found.StartupRetryAfter < 0 || found.State != "" && found.State.Validate() != nil || found.Reason.Validate() != nil || found.ChannelID != "" && !validDiscoveryID(found.ChannelID) || provider != core.ChatYouTube && len(choices) > 0 {
 		m.reportDiscovery(ctx, member, core.ChatFailed, core.ChatReasonConfiguration)
 		return false, ""
 	}
@@ -574,13 +628,24 @@ func (r *retrySchedule) waitForSlot(ctx context.Context) bool {
 			return true
 		}
 		// delay отсчитывает остаток времени до выхода самой старой попытки из окна.
-		delay := time.Until(r.attempts[0].Add(r.limits.ReconnectWindow))
+		delay := time.Until(r.nextSlotAt())
 		logChatRetry(ctx, r.logger, r.provider, r.operation, "sliding_window", string(core.ChatReasonLimit), delay, 0)
 		if !waitRetry(ctx, delay) {
 			return false
 		}
 	}
 	return false
+}
+
+// nextSlotAt возвращает время освобождения места в окне. Нулевое время означает,
+// что число записанных попыток ниже предела. Истёкшие отметки дают срок в прошлом.
+func (r *retrySchedule) nextSlotAt() time.Time {
+	// first определяет отметку, после выхода которой в окне останется место.
+	first := len(r.attempts) - r.limits.ReconnectAttempts
+	if first < 0 {
+		return time.Time{}
+	}
+	return r.attempts[first].Add(r.limits.ReconnectWindow)
 }
 
 // recordStart учитывает попытку в момент допуска. Ожидание сверки и мутации до допуска

@@ -15,6 +15,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -444,8 +445,16 @@ func TestStreamListLogsEveryReceivedMessage(t *testing.T) {
 			// silent и poll содержат полученные, но не публикуемые в ленту сообщения.
 			silent := fixtureDisplayEventWire("silent", 15, "Не показывать", false)
 			poll := fixtureDisplayEventWire("poll", 20, "Опрос", true)
-			useGRPCFixture(t, adapter, func(stream grpc.ServerStream, _ []byte) error {
-				// Обработчик передаёт пустое подтверждение, затем пакет с двумя элементами и опросом.
+			// calls отличает штатно завершившийся поток от временного отказа при продолжении.
+			var calls atomic.Int32
+			useGRPCFixture(t, adapter, func(stream grpc.ServerStream, raw []byte) error {
+				// Первый RPC передаёт пустое подтверждение, затем пакет с двумя элементами и опросом.
+				// Следующий заканчивается сетевым сбоем после проверки сохранённой позиции.
+				if calls.Add(1) != 1 {
+					checkFixtureStreamRequest(t, stream, raw, "next")
+					return status.Error(codes.Unavailable, "Синтетический сетевой сбой")
+				}
+				checkFixtureStreamRequest(t, stream, raw, "")
 				// err сообщает об отказе отправить подтверждение до истории.
 				if err := stream.SendMsg(fixtureBatchWire("first")); err != nil {
 					return err
@@ -456,7 +465,7 @@ func TestStreamListLogsEveryReceivedMessage(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			sink := &fixtureStreamSink{token: request.Token}
-			// err и retry подтверждают возобновление после последнего пакета и штатного для фикстуры EOF.
+			// err содержит исход чтения, retry хранит позицию. ok отличает указание на повтор от прочих исходов.
 			err := adapter.Read(ctx, request, sink)
 			retry, ok := errors.AsType[*core.ChatReadRetry](err)
 			if !ok || retry.ResumeToken != "next" || len(sink.messages) != 1 || sink.messages[0].ProviderMessageID != "public" {
@@ -544,7 +553,7 @@ func TestStreamListLogsEveryReceivedMessage(t *testing.T) {
 // TestStreamListCancellationClosesConfirmedRPC подтверждает CONNECTED пустым пакетом и проверяет,
 // что отмену наблюдает и клиент, и рантайм сервера, причём RPC стартует только один раз.
 func TestStreamListCancellationClosesConfirmedRPC(t *testing.T) {
-	// limits задаёт короткий срок первого ответа, который уже подтверждённый RPC переживает.
+	// limits задаёт общий срок подключения, который не ограничивает отдельный RPC YouTube.
 	limits := core.DefaultChatLimits()
 	limits.ConnectTimeout = 400 * time.Millisecond
 	// adapter обслуживает физическую попытку; stopped закрывается только после отмены на сервере.
@@ -578,13 +587,13 @@ func TestStreamListCancellationClosesConfirmedRPC(t *testing.T) {
 		result <- adapter.Read(reading, request, sink)
 	}()
 	awaitYouTubeFixture(t, deadline, confirmed)
-	// initialWindow проверяет, что решение об отмене принадлежит Manager после пустого подтверждения.
+	// initialWindow проверяет, что RPC продолжает чтение после истечения общего срока подключения.
 	initialWindow := time.NewTimer(limits.ConnectTimeout)
 	defer initialWindow.Stop()
 	select {
 	// readErr показывает преждевременное завершение подтверждённого RPC.
 	case readErr := <-result:
-		t.Fatalf("Пустой ответ не снял срок подключения: %v", readErr)
+		t.Fatalf("Подтверждённый RPC завершился до отмены: %v", readErr)
 	case <-initialWindow.C:
 	case <-deadline.Done():
 		t.Fatal(deadline.Err())
@@ -596,24 +605,24 @@ func TestStreamListCancellationClosesConfirmedRPC(t *testing.T) {
 	}
 }
 
-// TestStreamListBoundsHandshakeAndPerResponseSize проверяет два независимых ограничения
-// физического чтения. Ожидание первого ответа ограничено по времени, каждый пакет — по размеру.
-func TestStreamListBoundsHandshakeAndPerResponseSize(t *testing.T) {
+// TestStreamListBoundsRPCAndPerResponseSize проверяет переданный серверу срок RPC,
+// безопасный повтор после его истечения и отдельное ограничение байтов пакета.
+func TestStreamListBoundsRPCAndPerResponseSize(t *testing.T) {
 	// cases связывает тип ограничения с наблюдаемым сценарием локального сервера.
 	cases := []struct {
 		// name отличает ожидание ответа от проверяемого лимита байтов.
 		name string
-		// oversized выбирает немедленный чрезмерный ответ вместо зависшего первого ответа.
+		// oversized выбирает чрезмерный ответ вместо синтетического истечения срока.
 		oversized bool
 	}{
-		{"initial response timeout", false},
+		{"RPC deadline exceeded", false},
 		{"oversized response", true},
 	}
 	// tc задаёт один тип отказа до публикации каких-либо сообщений.
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Каждый подтест открывает отдельное TLS-соединение и проверяет его освобождение.
-			// limits ограничивает ожидание ответа и размер одного пакета независимо от ctx теста.
+			// limits задаёт короткий общий срок подключения и отдельный предел размера пакета.
 			limits := core.DefaultChatLimits()
 			limits.ConnectTimeout = 400 * time.Millisecond
 			limits.UpstreamMessageBytes = 512
@@ -623,22 +632,29 @@ func TestStreamListBoundsHandshakeAndPerResponseSize(t *testing.T) {
 			// stopped закрывается при физическом прекращении обработки запроса сервером.
 			stopped := make(chan struct{})
 			useGRPCFixture(t, adapter, func(stream grpc.ServerStream, raw []byte) error {
-				// Обработчик держит RPC открытым, пока клиент не сработает по нужному пределу.
+				// Обработчик сверяет срок RPC. При чрезмерном ответе проверяет отмену чтения.
 				defer close(stopped)
 				checkFixtureStreamRequest(t, stream, raw, request.ResumeToken)
-				if tc.oversized {
-					// large содержит валидное protobuf-сообщение больше сетевого ограничения.
-					large := fixtureBatchWire("oversized-progress", fixtureTextWire("oversized", fixtureChatID, strings.Repeat("a", 1024)))
-					// err сообщает о транспортном отказе отправки большого пакета.
-					if err := stream.SendMsg(large); err != nil {
-						return err
-					}
+				// deadline и ok подтверждают, что gRPC передал срок, remaining — его остаток на сервере.
+				deadline, ok := stream.Context().Deadline()
+				remaining := time.Until(deadline)
+				if !ok || remaining < 28*time.Second || remaining > 31*time.Second {
+					t.Errorf("Остаток срока RPC = %v, ожидалось около 30 секунд", remaining)
+				}
+				if !tc.oversized {
+					return status.Error(codes.DeadlineExceeded, "Синтетическое истечение срока RPC")
+				}
+				// large содержит валидное protobuf-сообщение больше сетевого ограничения.
+				large := fixtureBatchWire("oversized-progress", fixtureTextWire("oversized", fixtureChatID, strings.Repeat("a", 1024)))
+				// err сообщает о транспортном отказе отправки большого пакета.
+				if err := stream.SendMsg(large); err != nil {
+					return err
 				}
 				<-stream.Context().Done()
 				return stream.Context().Err()
 			})
 			// ctx и cancel обнаруживают зависшее чтение независимо от внутреннего таймера.
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
 			defer cancel()
 			// sink фиксирует, что непроверенный первый ответ не подтвердил подключение.
 			sink := &fixtureStreamSink{token: request.Token}
